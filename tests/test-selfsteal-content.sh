@@ -324,6 +324,61 @@ check_port 99999999999999999999999; assert_rc "$?" 1
 it "template_command refuses an api-stub installation"
 assert_contains "$(awk '/^template_command\(\) \{/ { f = 1 } f { print } f && $0 == "}" { f = 0 }' "$SCRIPT_UNDER_TEST")" "missing or invalid credentials"
 
+# --- template download through the GitHub API ------------------------------------
+eval "$(awk '/^download_via_api\(\) \{/ { f = 1 } f { print } f && $0 == "}" { f = 0 }' "$SCRIPT_UNDER_TEST")"
+show_download_summary() { :; }
+# The tree as api.github.com returns it (pretty-printed, "key": "value"), or compact
+tree_json() {
+    local e sep="" nl=$'\n'
+    [ "$1" = compact ] && nl=""
+    printf '{%s"tree": [' "$nl"
+    for e in sni-templates/converter:tree sni-templates/converter/index.html:blob \
+        sni-templates/converter/assets:tree sni-templates/converter/assets/v1/style.css:blob \
+        sni-templates/converter-x/index.html:blob selfsteal.sh:blob; do
+        if [ "$1" = compact ]; then
+            printf '%s{"path":"%s","mode":"100644","type":"%s","sha":"0"}' "$sep" "${e%:*}" "${e##*:}"
+        else
+            printf '%s\n    {\n      "path": "%s",\n      "mode": "100644",\n      "type": "%s",\n      "sha": "0"\n    }' "$sep" "${e%:*}" "${e##*:}"
+        fi
+        sep=","
+    done
+    printf '%s]}%s' "$nl" "$nl"
+}
+# run_api <pretty|compact>: prints the downloaded files; every request goes to the curl stub
+run_api() {
+    local dir="$SANDBOX/api-$1" fmt="$1"
+    mkdir -p "$dir"
+    (
+        cd "$dir" || exit 1
+        wget() { return 1; }
+        curl() {
+            local url="" out=""
+            while [ $# -gt 0 ]; do
+                case "$1" in -o) out="$2"; shift ;; http*) url="$1" ;; esac
+                shift
+            done
+            case "$url" in
+                https://api.github.com/*) tree_json "$fmt" ;;
+                */sni-templates/converter/assets) return 22 ;;
+                *) printf '%s' "$url" > "$out" ;;
+            esac
+        }
+        download_via_api converter >/dev/null 2>&1 || echo "rc=$?"
+        find . -type f | sort
+    )
+}
+
+it "the GitHub API download gets every file of the template, nested ones included"
+assert_eq "$(run_api pretty)" "./assets/v1/style.css
+./index.html"
+
+it "...from this repository's raw URL"
+assert_eq "$(cat "$SANDBOX/api-pretty/assets/v1/style.css")" "https://raw.githubusercontent.com/celestialhq/obla-node-starter/main/sni-templates/converter/assets/v1/style.css"
+
+it "...and also when the API answers with compact JSON"
+assert_eq "$(run_api compact)" "./assets/v1/style.css
+./index.html"
+
 # --- argument parsing ----------------------------------------------------------
 it "--trojan-fallback-port rejects a non-numeric port"
 out=$(bash "$SCRIPT_UNDER_TEST" --trojan-fallback-port=abc help 2>&1); rc=$?

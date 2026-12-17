@@ -4941,11 +4941,7 @@ download_via_git() {
 download_via_api() {
     local template_folder="$1"
     
-    if ! command -v wget >/dev/null 2>&1; then
-        return 1
-    fi
-    
-    echo -e "${WHITE}📦 Using wget for recursive download...${NC}"
+    echo -e "${WHITE}📦 Using the GitHub API for download...${NC}"
     
     local api_url="https://api.github.com/repos/celestialhq/obla-node-starter/git/trees/main?recursive=1"
     local tree_data
@@ -4959,7 +4955,9 @@ download_via_api() {
     echo -e "${WHITE}📥 Downloading files...${NC}"
     
     local template_files
-    template_files=$(echo "$tree_data" | grep -o '"path":[^,]*' | sed 's/"path":"//' | sed 's/"//' | grep "^sni-templates/$template_folder/")
+    # Only files ("blob"), not directories; GitHub pretty-prints the JSON, one key per line
+    template_files=$(echo "$tree_data" | tr -d '\n' | grep -oE '"path": *"[^"]*", *"mode": *"[^"]*", *"type": *"blob"' \
+        | sed -E 's/^"path": *"([^"]*)".*/\1/' | grep "^sni-templates/$template_folder/")
     
     local files_downloaded=0
     
@@ -4974,7 +4972,7 @@ download_via_api() {
             file_dir=$(dirname "$relative_path")
             [ "$file_dir" != "." ] && create_dir_safe "$file_dir"
             
-            if wget -q "$file_url" -O "$relative_path" 2>/dev/null; then
+            if curl -fsSL "$file_url" -o "$relative_path" 2>/dev/null; then
                 echo -e "${GREEN}   ✅ $relative_path${NC}"
                 ((files_downloaded++))
             fi
