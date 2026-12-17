@@ -3,7 +3,8 @@
 # configs of selfsteal.sh, starts them in real containers and verifies that
 #   - /.well-known/acme-challenge/<token> is served from the webroot on port 80
 #   - an unknown challenge file is 404 and everything else keeps its behaviour
-#     (301 redirect for the template site, 401 JSON for the API stub)
+#     (301 redirect to HTTPS on port 80 for both the template site and the API stub;
+#     the API stub answers its JSON 401 on HTTPS only)
 #   - the web server really loads the config (nginx -t / caddy adapt) and the main
 #     HTTPS site answers with the temporary bootstrap certificate (SNI via --resolve)
 # Needs docker and the images caddy:2.11.4, nginx:1.30.7-alpine, curlimages/curl,
@@ -117,11 +118,11 @@ probe_http() {   # name, template|api-stub
     check "$name: challenge file is served" "200" "$(http_code /.well-known/acme-challenge/x)"
     check "$name: challenge body is the token" "$token" "$(curl -s --max-time 5 -H "Host: $DOMAIN" "http://127.0.0.1:$HOST_PORT/.well-known/acme-challenge/x")"
     check "$name: unknown challenge file" "404" "$(http_code /.well-known/acme-challenge/nope)"
-    if [ "$kind" = template ]; then
-        check "$name: other paths still redirect" "301" "$(http_code /foo)"
-    else
-        check "$name: other paths still answer the stub" "401" "$(http_code /foo)"
-    fi
+    # port 80 redirects for both kinds ($kind only labels the check); the stub's 401 is HTTPS-only
+    check "$name ($kind): other paths redirect to HTTPS" "301" "$(http_code /foo)"
+    check "$name ($kind): the redirect target is https://$DOMAIN/foo" "https://$DOMAIN/foo" "$(curl -s --max-time 5 -o /dev/null -D - -H "Host: $DOMAIN" "http://127.0.0.1:$HOST_PORT/foo" | tr -d '\r' | sed -n 's/^[Ll]ocation: //p')"
+    # HTTP/1.0 probes may send no Host header at all; the redirect must still name the domain
+    check "$name ($kind): a request without Host redirects to the domain" "https://$DOMAIN/foo" "$(curl -s --http1.0 --max-time 5 -o /dev/null -D - -H 'Host:' "http://127.0.0.1:$HOST_PORT/foo" | tr -d '\r' | sed -n 's/^[Ll]ocation: //p')"
     # a file created after the server started must be visible at once (no caching)
     echo "late" > "$dir/html/.well-known/acme-challenge/late"; chmod a+r "$dir/html/.well-known/acme-challenge/late"
     check "$name: a file created later is served" "200" "$(http_code /.well-known/acme-challenge/late)"

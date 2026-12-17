@@ -7,7 +7,7 @@
 | Утилита | Версия | Команда после установки | Назначение |
 |---|---|---|---|
 | `remnanode.sh` | 5.0.0 | `remnanode` | RemnaNode (контейнер `remnawave/node`) и Xray-core, геоданные roscomvpn |
-| `selfsteal.sh` | 3.0.0 | `selfsteal` | Сайт-маскировка для Xray Reality на Caddy или Nginx, сертификаты, шаблоны сайтов |
+| `selfsteal.sh` | 3.1.0 | `selfsteal` | Сайт-маскировка для Xray Reality на Caddy или Nginx, сертификаты, шаблоны сайтов |
 | `warp.sh` | 1.0.0 | `warp-manager` | Cloudflare WARP (через wgcf и WireGuard), готовые outbound для Xray, watchdog |
 
 Репозиторий: https://github.com/celestialhq/obla-node-starter, ветка `main`.
@@ -63,7 +63,7 @@
 # RemnaNode
 bash <(curl -Ls https://raw.githubusercontent.com/celestialhq/obla-node-starter/main/remnanode.sh) @ install
 
-# Selfsteal (спросит, Caddy или Nginx)
+# Selfsteal (спросит, Nginx или Caddy; по умолчанию Nginx)
 bash <(curl -Ls https://raw.githubusercontent.com/celestialhq/obla-node-starter/main/selfsteal.sh) @ install
 
 # WARP
@@ -201,12 +201,16 @@ HTML в `html/` внутри каталога. Одновременно став
 
 ### Caddy или Nginx
 
-- Без `--caddy`/`--nginx` установка в терминале спрашивает, какой сервер ставить. Без терминала или с
-  `--force` ставится Caddy.
+- На чистом сервере без `--caddy`/`--nginx` установка в терминале спрашивает, какой сервер ставить
+  (Enter = Nginx); с `--force` или без терминала берётся Nginx. Если сервер уже установлен, вопроса нет
+  и он сохраняется; перейти с Caddy на Nginx: `sudo selfsteal --nginx install`.
+- Почему Nginx по умолчанию: Reality отдаёт сканеру чужой трафик «как есть» на `target`, и сканер видит
+  служебные кадры HTTP/2 этого сервера. У Caddy (Go) это `net/http2`, как у xray, а у Nginx настоящий
+  почерк nginx. Настройки в Caddy для этого нет. При установке Caddy скрипт выводит предупреждение.
 - `--nginx`: по умолчанию слушает Unix-сокет `/dev/shm/nginx.sock` (`--socket`); `--tcp` переключает
   на TCP-порт.
 - `--caddy`: всегда TCP-порт, `--socket`/`--tcp` для Caddy игнорируются (с предупреждением).
-  HTTP/3 выключен, включается `--h3` (`--quic`).
+  HTTP/3 выключен, включается `--h3` (`--quic`; с Nginx флаг игнорируется с предупреждением).
 - HTTPS-порт по умолчанию 9443 (`--port`), слушает на `127.0.0.1`.
 
 Что прописать в Xray Reality (`serverNames` = ваш домен):
@@ -234,7 +238,7 @@ sudo selfsteal --nginx --force --domain reality.example.com --port 8443 --templa
 | Флаг | Действие |
 |---|---|
 | `--domain D`, `--port N`, `--template N` | домен, порт, номер шаблона 1-11 |
-| `--api-stub` | вместо сайта отдавать JSON с кодом 401 (`{"error":"unauthorized",...}`) |
+| `--api-stub` | вместо сайта отдавать JSON с кодом 401 (`{"error":"unauthorized",...}`) по HTTPS; порт 80 редиректит на HTTPS (301) |
 | `--no-randomize` | не менять шаблон при установке (по умолчанию он слегка уникализируется) |
 | `--external-cert` / `--no-external-cert` | общий сертификат acme.sh для веб-сервера и ноды / отключить |
 | `--remnanode-container NAME` | контейнер ноды, который перезапускается при продлении (по умолчанию `remnanode`) |
@@ -245,6 +249,59 @@ sudo selfsteal --nginx --force --domain reality.example.com --port 8443 --templa
 
 Опции вида `--debug` и `--source URL` (URL на `selfsteal.sh`) нужно ставить первыми в строке, до
 остальных флагов.
+
+Порт 80 всегда отвечает редиректом `301` на `https://` (и в режиме сайта, и с `--api-stub`), кроме пути
+`/.well-known/acme-challenge/` для выпуска сертификата. Ответ 204/401/404 на голом HTTP выдаёт сайт,
+поднятый «для вида».
+
+### Hysteria2 рядом с VLESS Reality на порту 443
+
+Нужны и TCP, и UDP 443. Инбаунд Hysteria2 создаётся в панели, selfsteal его не ставит. Голый Hysteria2
+на UDP 443 отвечает на любой QUIC-запрос сканера кодом 404 и параметрами QUIC, как у прокси (DATAGRAM,
+большие окна). Выберите один из вариантов (не комбинируйте).
+
+**Вариант 1, рекомендуется: salamander.** В `streamSettings` инбаунда:
+
+```json
+"finalmask": { "udp": [ { "type": "salamander", "settings": { "password": "<случайный>" } } ] }
+```
+
+Пароль: `openssl rand -hex 16`. Тот же объект нужно вставить в поле Final Mask хоста в Remnawave, иначе
+клиенты не подключатся. Зонды не получают ответа вообще. Цена: трафик перестаёт выглядеть как QUIC.
+
+Полный инбаунд (формат проверен на Xray 26.11.9; сертификат тот же, что у TCP-сайта, например из
+`--external-cert`):
+
+```json
+{
+  "port": 443,
+  "protocol": "hysteria",
+  "settings": { "version": 2, "users": [] },
+  "streamSettings": {
+    "network": "hysteria",
+    "security": "tls",
+    "tlsSettings": {
+      "alpn": ["h3"],
+      "certificates": [
+        { "certificateFile": "/etc/ssl/selfsteal/fullchain.crt", "keyFile": "/etc/ssl/selfsteal/private.key" }
+      ]
+    },
+    "hysteriaSettings": { "version": 2 },
+    "finalmask": { "udp": [ { "type": "salamander", "settings": { "password": "<случайный>" } } ] }
+  }
+}
+```
+
+**Вариант 2: masquerade.** В `hysteriaSettings`, на сайт из `--trojan-fallback` (порт по умолчанию 7077):
+
+```json
+"masquerade": { "type": "proxy", "url": "http://127.0.0.1:7077" }
+```
+
+Сертификат должен быть тем же, что у TCP-сайта (`--external-cert`, `/etc/ssl/selfsteal/...`). Слабее: сканер
+по-прежнему видит QUIC DATAGRAM. С salamander не совмещать: без пароля до страницы никто не дойдёт.
+
+Если Hysteria2 не используется, на UDP 443 не должно ничего слушать.
 
 ### Шаблоны
 
@@ -375,7 +432,7 @@ sudo warp-manager install-warp --license 1a2b3c4d-5e6f7g8h-9i0j1k2l    # сра�
 | Утилита | Команда |
 |---|---|
 | remnanode | `sudo remnanode update` (обновляет скрипт автоматически и затем ноду); только скрипт: `sudo remnanode install-script` |
-| selfsteal | `sudo selfsteal update` (сравнивает версии, спрашивает подтверждение, показывает версию Nginx) |
+| selfsteal | `sudo selfsteal update` (сравнивает версии, спрашивает подтверждение, показывает версию Nginx). Заменяется только скрипт; конфиг веб-сервера (порт 80, сервер по умолчанию) пересоздаётся переустановкой |
 | warp-manager | `sudo warp-manager self-update`; проверить: `sudo warp-manager check-updates` |
 
 `remnanode` скачивает скрипт с `raw.githubusercontent.com`, при недоступности пробует зеркала jsDelivr,

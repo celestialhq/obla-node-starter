@@ -7,9 +7,9 @@
 # ║  Based on remnawave-scripts by DigneZzZ (MIT)                  ║
 # ║  License: MIT                                                  ║
 # ╚════════════════════════════════════════════════════════════════╝
-# VERSION=3.0.0
+# VERSION=3.1.0
 
-SCRIPT_VERSION="3.0.0"
+SCRIPT_VERSION="3.1.0"
 
 # Handle @ prefix for consistency with other scripts
 if [ $# -gt 0 ] && [ "$1" = "@" ]; then
@@ -88,7 +88,7 @@ EXTERNAL_CERT_EXPLICIT=false
 ACME_SERVER_EXPLICIT=false
 REMNANODE_CONTAINER_EXPLICIT=false
 
-# Content mode: "template" (website template) or "api-stub" (JSON 401 response)
+# Content mode: "template" (website template) or "api-stub" (JSON 401 on HTTPS; port 80 redirects)
 CONTENT_MODE="template"
 API_STUB_BODY='{"error":"unauthorized","message":"missing or invalid credentials"}'
 
@@ -110,8 +110,11 @@ SHARED_SSL_BASE="/opt/remnawave/shared-ssl"      # <base>/<domain>/{fullchain.cr
 REMNANODE_CERT_MOUNT_TARGET="/etc/ssl/selfsteal" # in-container mount target
 ACME_SERVER="letsencrypt"                        # --staging => letsencrypt_test
 
-# Web Server Selection (caddy or nginx)
-WEB_SERVER="caddy"
+# Web Server Selection (caddy or nginx). Nginx is the default for fresh installs:
+# Caddy is written in Go, so its HTTP/2 SETTINGS look like Go net/http2 (same as xray)
+# to a scanner that Reality relays to the dest. Existing installs keep their server
+# (detect_existing_installation).
+WEB_SERVER="nginx"
 WEB_SERVER_EXPLICIT=false
 WEB_SERVER_CONFIG_FILE=""
 
@@ -2302,19 +2305,19 @@ done
 # Initialize web server configuration based on selection
 init_web_server_config() {
     case "$WEB_SERVER" in
-        nginx)
-            CONTAINER_NAME="nginx-selfsteal"
-            VOLUME_PREFIX="nginx"
-            APP_DIR="/opt/nginx-selfsteal"
-            HTML_DIR="/opt/nginx-selfsteal/html"
-            WEB_SERVER_CONFIG_FILE="nginx.conf"
-            ;;
-        caddy|*)
+        caddy)
             CONTAINER_NAME="caddy-selfsteal"
             VOLUME_PREFIX="caddy"
             APP_DIR="/opt/caddy"
             HTML_DIR="/opt/caddy/html"
             WEB_SERVER_CONFIG_FILE="Caddyfile"
+            ;;
+        nginx|*)
+            CONTAINER_NAME="nginx-selfsteal"
+            VOLUME_PREFIX="nginx"
+            APP_DIR="/opt/nginx-selfsteal"
+            HTML_DIR="/opt/nginx-selfsteal/html"
+            WEB_SERVER_CONFIG_FILE="nginx.conf"
             ;;
     esac
 }
@@ -2331,7 +2334,7 @@ detect_existing_installation() {
 
 # Ask which web server to install when none was chosen by flag.
 # Asks only on a fresh host in an interactive terminal: --caddy/--nginx,
-# --force and non-interactive runs keep the old default (Caddy).
+# --force and non-interactive runs use the default (Nginx).
 # An existing installation is kept as the target, so a bare `install`
 # never offers to replace Nginx with Caddy by accident.
 installed_web_server_exists() {
@@ -2357,16 +2360,16 @@ select_web_server_interactive() {
     [ "$USE_SOCKET" = false ] && nginx_mode="TCP"
 
     echo -e "${WHITE}🌐 Select web server:${NC}"
-    echo -e "   ${WHITE}1)${NC} Caddy ${GRAY}(default; automatic SSL)${NC}"
-    echo -e "   ${WHITE}2)${NC} Nginx ${GRAY}($nginx_mode; quieter against active probing)${NC}"
+    echo -e "   ${WHITE}1)${NC} Nginx ${GRAY}(default; $nginx_mode; quieter against active probing)${NC}"
+    echo -e "   ${WHITE}2)${NC} Caddy ${GRAY}(automatic SSL; its HTTP/2 is recognisable as Go)${NC}"
     echo
 
     local choice
     while true; do
         read -r -p "Select option [1-2, Enter = 1]: " choice || choice=""
         case "$choice" in
-            ""|1) WEB_SERVER="caddy"; break ;;
-            2)    WEB_SERVER="nginx"; break ;;
+            ""|1) WEB_SERVER="nginx"; break ;;
+            2)    WEB_SERVER="caddy"; break ;;
             *)    echo -e "${RED}❌ Enter 1 or 2${NC}" ;;
         esac
     done
@@ -2746,7 +2749,7 @@ validate_domain_dns() {
 }
 
 # ===== TESTABLE-BLOCK: caddy-api-stub =====
-# Print the handler lines of an API-stub site (JSON 401). $1 = indentation (default: one tab).
+# Print the handler lines of an API-stub HTTPS site (JSON 401). $1 = indentation (default: one tab).
 caddy_api_stub_handler() {
     local tab=$'\t'; local ind="${1:-$tab}"
     printf '%sheader Content-Type application/json\n' "$ind"
@@ -2760,10 +2763,11 @@ caddy_api_stub_respond() {
 }
 
 # acme.sh HTTP-01 webroot route: serves /.well-known/acme-challenge/* from the webroot
-# mounted at /var/www/html. It lives in a `handle` block so it wins over the redirect /
-# the 401 in the same site (redir and respond are sorted before handle otherwise).
+# mounted at /var/www/html. It lives in a `handle` block so it wins over the HTTP -> HTTPS
+# redirect in the same site (redir is sorted before handle otherwise, so the redirect is
+# wrapped in its own `handle` too).
 caddy_acme_webroot_handle() {
-    printf '\t# acme.sh HTTP-01 webroot (host: $HTML_DIR); must win over the redirect/stub\n'
+    printf '\t# acme.sh HTTP-01 webroot (host: $HTML_DIR); must win over the redirect\n'
     printf '\thandle /.well-known/acme-challenge/* {\n\t\troot * /var/www/html\n\t\tfile_server\n\t}\n'
 }
 
@@ -2792,7 +2796,8 @@ caddy_template_add_acme_route() {
     rm -f "${tmp:?}"
 }
 
-# Write the API-stub Caddyfile ($1 = true for manual SSL certificates, $2 = true to
+# Write the API-stub Caddyfile (HTTPS sites answer a JSON 401; port 80 always redirects
+# to HTTPS so scanners see a normal site) ($1 = true for manual SSL certificates, $2 = true to
 # serve the acme.sh webroot on the HTTP site, external-cert mode).
 # The global block mirrors the website-template Caddyfile verbatim, so the
 # __CADDY_PROTOCOLS__ substitution and admin/log settings behave identically.
@@ -2835,11 +2840,9 @@ EOF
         printf 'http://{$SELF_STEAL_DOMAIN} {\n\tbind 0.0.0.0\n'
         if [ "$acme_webroot" = true ]; then
             caddy_acme_webroot_handle
-            printf '\thandle {\n'
-            caddy_api_stub_handler $'\t\t'
-            printf '\t}\n\tlog off\n'
+            printf '\thandle {\n\t\tredir https://{$SELF_STEAL_DOMAIN}{uri} permanent\n\t}\n\tlog off\n'
         else
-            caddy_api_stub_respond
+            printf '\tredir https://{$SELF_STEAL_DOMAIN}{uri} permanent\n\tlog off\n'
         fi
         printf '}\n\n'
 
@@ -2855,8 +2858,10 @@ EOF
         printf '}\n\n'
 
         printf ':80 {\n\tbind 0.0.0.0\n'
-        caddy_api_stub_respond
-        printf '}\n'
+        printf '\t# No Host header (HTTP/1.0 probes): {host} is empty, redirect to the domain\n'
+        printf '\t@nohost `{http.request.host} == ""`\n'
+        printf '\tredir @nohost https://{$SELF_STEAL_DOMAIN}{uri} permanent\n'
+        printf '\tredir https://{host}{uri} permanent\n\tlog off\n}\n'
     } >> "$cf"
 
     if [ "$use_manual_ssl" = true ]; then
@@ -3238,7 +3243,10 @@ https://{$SELF_STEAL_DOMAIN} {
 
 :80 {
 	bind 0.0.0.0
-	respond 204
+	# No Host header (HTTP/1.0 probes): {host} is empty, redirect to the domain
+	@nohost `{http.request.host} == ""`
+	redir @nohost https://{$SELF_STEAL_DOMAIN}{uri} permanent
+	redir https://{host}{uri} permanent
 	log off
 }
 EOF
@@ -3322,7 +3330,10 @@ https://{$SELF_STEAL_DOMAIN} {
 
 :80 {
 	bind 0.0.0.0
-	respond 204
+	# No Host header (HTTP/1.0 probes): {host} is empty, redirect to the domain
+	@nohost `{http.request.host} == ""`
+	redir @nohost https://{$SELF_STEAL_DOMAIN}{uri} permanent
+	redir https://{host}{uri} permanent
 	log off
 }
 EOF
@@ -3586,7 +3597,7 @@ EOF
         # Unix socket configuration for Xray Reality
         if [ "$CONTENT_MODE" = "api-stub" ]; then
         cat > "$APP_DIR/conf.d/selfsteal.conf" << EOF
-# HTTP server - API stub and ACME challenge
+# HTTP server - redirect to HTTPS and ACME challenge (the 401 stub is HTTPS-only)
 server {
     listen 80 default_server;
     listen [::]:80 default_server;
@@ -3600,9 +3611,9 @@ server {
         try_files \$uri =404;
     }
 
+    # Redirect all other traffic to HTTPS
     location / {
-        default_type application/json;
-        return 401 '$API_STUB_BODY';
+        return 301 https://\$host\$request_uri;
     }
 }
 
@@ -3719,7 +3730,7 @@ EOF
         # TCP port configuration
         if [ "$CONTENT_MODE" = "api-stub" ]; then
         cat > "$APP_DIR/conf.d/selfsteal.conf" << EOF
-# HTTP server - API stub and ACME challenge
+# HTTP server - redirect to HTTPS and ACME challenge (the 401 stub is HTTPS-only)
 server {
     listen 80 default_server;
     listen [::]:80 default_server;
@@ -3733,9 +3744,9 @@ server {
         try_files \$uri =404;
     }
 
+    # Redirect all other traffic to HTTPS
     location / {
-        default_type application/json;
-        return 401 '$API_STUB_BODY';
+        return 301 https://\$host\$request_uri;
     }
 }
 
@@ -3968,6 +3979,12 @@ install_command() {
     select_web_server_interactive
     if [ "$WEB_SERVER" = "caddy" ] && [ -n "$SOCKET_MODE_FLAG" ]; then
         log_warning "$SOCKET_MODE_FLAG applies to Nginx only, ignored for Caddy"
+    fi
+    if [ "$WEB_SERVER" = "caddy" ]; then
+        log_warning "Caddy's HTTP/2 looks like Go net/http2 (same as xray) to scanners; use --nginx to avoid it"
+    fi
+    if [ "$WEB_SERVER" = "nginx" ] && [ "${ENABLE_H3:-false}" = true ]; then
+        log_warning "--h3 applies to Caddy only, ignored for Nginx"
     fi
     local server_display_name
     if [ "$WEB_SERVER" = "nginx" ]; then
@@ -4426,7 +4443,7 @@ install_command() {
     if [ "$CONTENT_MODE" = "api-stub" ]; then
         echo
         echo -e "${WHITE}API Stub Mode${NC}"
-        echo -e "${GRAY}HTTP/HTTPS requests will receive a JSON 401 response.${NC}"
+        echo -e "${GRAY}HTTPS requests receive a JSON 401 response; HTTP redirects to HTTPS.${NC}"
         installed_template="API stub (401)"
     else
     # Install random template instead of default HTML
@@ -6244,6 +6261,12 @@ uninstall_command() {
     if [ "$had_external_cert" = true ]; then
         echo -e "${GRAY}Note: shared certificate files under $SHARED_SSL_BASE were preserved${NC}"
     fi
+
+    # The menu keeps running: forget the removed server unless it was chosen by flag
+    if [ "$WEB_SERVER_EXPLICIT" != true ]; then
+        WEB_SERVER="nginx"
+        detect_existing_installation
+    fi
 }
 
 edit_command() {
@@ -6360,9 +6383,10 @@ show_help() {
     echo -e "  ${CYAN}$APP_NAME${NC} [${GRAY}command${NC}] [${GRAY}options${NC}]"
     echo
     echo -e "${WHITE}Server Options:${NC}"
-    printf "   ${CYAN}%-22s${NC} %s\n" "--nginx" "Use Nginx as web server"
-    echo -e "   ${GRAY}Without --caddy/--nginx, install asks which one to use${NC}"
-    printf "   ${CYAN}%-22s${NC} %s\n" "--caddy" "Use Caddy as web server (default without a TTY or with --force)"
+    printf "   ${CYAN}%-22s${NC} %s\n" "--nginx" "Use Nginx as web server (default)"
+    echo -e "   ${GRAY}Without --caddy/--nginx: an installed server is kept, otherwise install asks${NC}"
+    echo -e "   ${GRAY}(Enter, --force or no terminal = Nginx)${NC}"
+    printf "   ${CYAN}%-22s${NC} %s\n" "--caddy" "Use Caddy as web server (HTTP/2 is recognisable as Go)"
     echo
     echo -e "${WHITE}Caddy Options:${NC}"
     printf "   ${CYAN}%-22s${NC} %s\n" "--h3, --quic" "Enable HTTP/3 (QUIC) — OFF by default"
@@ -6378,7 +6402,7 @@ show_help() {
     printf "   ${CYAN}%-22s${NC} %s\n" "--domain <domain>" "Domain for installation"
     printf "   ${CYAN}%-22s${NC} %s\n" "--port <port>" "HTTPS port (default: 9443)"
     printf "   ${CYAN}%-22s${NC} %s\n" "--template <1-11>" "Template number to install"
-    printf "   ${CYAN}%-22s${NC} %s\n" "--api-stub" "Serve a JSON 401 API stub instead of a website template"
+    printf "   ${CYAN}%-22s${NC} %s\n" "--api-stub" "Serve a JSON 401 API stub on HTTPS (HTTP redirects) instead of a website template"
     printf "   ${CYAN}%-22s${NC} %s\n" "--trojan-fallback" "Add a plain-HTTP trojan fallback site on 127.0.0.1"
     printf "   ${CYAN}%-22s${NC} %s\n" "--trojan-fallback-port" "Trojan fallback port (default 7077, implies --trojan-fallback)"
     echo
@@ -6762,6 +6786,24 @@ guide_command() {
     echo -e "${WHITE}• SNI:${NC} ${domain:-your-domain.com}"
     echo
 
+    local tf_port
+    tf_port=$(read_install_setting "$APP_DIR/.env" TROJAN_FALLBACK_PORT) || tf_port="$TROJAN_FALLBACK_PORT"
+    echo -e "${BLUE}🛰️  Hysteria2 next to Reality on port 443 (TCP + UDP):${NC}"
+    echo -e "${GRAY}A bare Hysteria2 inbound on UDP 443 answers any QUIC probe with 404 and proxy-like${NC}"
+    echo -e "${GRAY}QUIC parameters. The inbound lives in the panel; pick ONE option (do not combine):${NC}"
+    echo -e "${WHITE}Option 1 (recommended): salamander${NC}${GRAY} - probes get no answer at all.${NC}"
+    echo -e "${GRAY}Add to the inbound's streamSettings (password: ${WHITE}openssl rand -hex 16${GRAY}):${NC}"
+    echo -e "${WHITE}   \"finalmask\": { \"udp\": [ { \"type\": \"salamander\", \"settings\": { \"password\": \"<random>\" } } ] }${NC}"
+    echo -e "${GRAY}Put the SAME object into the Final Mask field of the host in Remnawave, otherwise${NC}"
+    echo -e "${GRAY}clients cannot connect. Trade-off: the traffic no longer looks like QUIC.${NC}"
+    echo -e "${WHITE}Option 2: masquerade${NC}${GRAY} - weaker, a scanner still sees QUIC DATAGRAM.${NC}"
+    echo -e "${GRAY}In hysteriaSettings (needs --trojan-fallback; the certificate must be the domain${NC}"
+    echo -e "${GRAY}certificate of the TCP site, e.g. --external-cert: /etc/ssl/selfsteal/...):${NC}"
+    echo -e "${WHITE}   \"masquerade\": { \"type\": \"proxy\", \"url\": \"http://127.0.0.1:${tf_port}\" }${NC}"
+    echo -e "${GRAY}Do not combine with salamander: nobody without the password would reach the page.${NC}"
+    echo -e "${YELLOW}If Hysteria2 is not used, nothing should listen on UDP 443.${NC}"
+    echo
+
     echo -e "${BLUE}🔍 Testing Your Setup:${NC}"
     echo -e "${GRAY}1. Check if $server_name is running:${NC}"
     echo -e "${CYAN}   selfsteal status${NC}"
@@ -6813,7 +6855,7 @@ main_menu() {
         fi
         # Fresh host, no flag: the installer will ask, so name both.
         if [ "$WEB_SERVER_EXPLICIT" != true ] && [ ! -f "$APP_DIR/docker-compose.yml" ]; then
-            server_name="Caddy / Nginx"
+            server_name="Nginx / Caddy"
         fi
 
         clear

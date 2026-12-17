@@ -46,11 +46,40 @@ it "api-stub Caddyfile keeps proxy_protocol and the access log block"
 assert_contains "$caddyfile" "proxy_protocol {"
 assert_contains "$caddyfile" "output file /var/log/caddy/access.log"
 
-it "api-stub Caddyfile answers 401 in four site blocks"
-assert_eq "$(count "$CF" 'respond `'"$BODY"'` 401')" "4"
+it "api-stub Caddyfile answers 401 only in the HTTPS and internal-port site blocks"
+assert_eq "$(count "$CF" 'respond `'"$BODY"'` 401')" "2"
 
-it "api-stub Caddyfile sets Content-Type application/json in each block"
-assert_eq "$(count "$CF" 'header Content-Type application/json')" "4"
+it "api-stub Caddyfile sets Content-Type application/json in each 401 block"
+assert_eq "$(count "$CF" 'header Content-Type application/json')" "2"
+
+it "api-stub Caddyfile redirects the domain HTTP site to HTTPS (301) at site level, log off kept"
+http_site=$(sed -n '/^http:\/\/{\$SELF_STEAL_DOMAIN} {/,/^}/p' "$CF")
+assert_contains "$http_site" '	redir https://{$SELF_STEAL_DOMAIN}{uri} permanent'
+assert_contains "$http_site" "	log off"
+assert_not_contains "$http_site" "respond"
+assert_not_contains "$http_site" "handle"
+
+it "api-stub Caddyfile :80 catch-all redirects to HTTPS on the requested host, no 401/204"
+catchall=$(sed -n '/^:80 {/,/^}/p' "$CF")
+assert_contains "$catchall" '	redir https://{host}{uri} permanent'
+assert_contains "$catchall" "	log off"
+assert_not_contains "$catchall" "respond"
+
+it "api-stub Caddyfile keeps the 401 on the HTTPS site and the internal-port site"
+https_site=$(sed -n '/^https:\/\/{\$SELF_STEAL_DOMAIN} {/,/^}/p' "$CF")
+port_site=$(sed -n '/^:{\$SELF_STEAL_PORT} {/,/^}/p' "$CF")
+assert_contains "$https_site" "401"
+assert_contains "$port_site" "401"
+
+it "api-stub Caddyfile with the ACME webroot keeps the ACME handle ahead of the redirect handle"
+write_api_stub_caddyfile false true
+http_site=$(sed -n '/^http:\/\/{\$SELF_STEAL_DOMAIN} {/,/^}/p' "$CF")
+assert_contains "$http_site" "handle /.well-known/acme-challenge/* {"
+assert_contains "$http_site" "	handle {
+		redir https://{\$SELF_STEAL_DOMAIN}{uri} permanent
+	}"
+assert_not_contains "$http_site" "401"
+write_api_stub_caddyfile false
 
 it "api-stub Caddyfile serves no files"
 assert_not_contains "$caddyfile" "file_server"
@@ -190,11 +219,20 @@ it "rendered nginx api-stub configs exist for both socket and TCP modes"
 assert_contains "$sock_conf" "server_name example.com;"
 assert_contains "$tcp_conf" "server_name example.com;"
 
-it "rendered nginx api-stub configs return the JSON 401 and keep the ACME location"
+it "rendered nginx api-stub configs return the JSON 401 on HTTPS and keep the ACME location"
 for conf in "$sock_conf" "$tcp_conf"; do
     assert_contains "$conf" "return 401 '$BODY';"
     assert_contains "$conf" "default_type application/json;"
     assert_contains "$conf" "location ^~ /.well-known/acme-challenge/"
+done
+
+it "rendered nginx api-stub configs redirect port 80 to HTTPS and never answer 401 there"
+for conf in "$sock_conf" "$tcp_conf"; do
+    http80=$(printf '%s\n' "$conf" | awk '/^server \{/ { n++ } n == 1 { print }')
+    assert_contains "$http80" "listen 80 default_server;"
+    assert_contains "$http80" 'return 301 https://$host$request_uri;'
+    assert_not_contains "$http80" "401"
+    assert_not_contains "$http80" "return 204"
 done
 
 it "rendered nginx api-stub configs keep the upstream listen lines"
@@ -295,6 +333,14 @@ prompt_fires; assert_rc "$?" 1
 it "the content prompt never fires with --api-stub"
 FORCE_MODE=false FORCE_TEMPLATE="" CONTENT_MODE=api-stub FAKE_TTY_RC=0
 prompt_fires; assert_rc "$?" 1
+
+it "a Caddy install prints one warning about the Go net/http2 fingerprint and points at --nginx"
+assert_eq "$(printf '%s\n' "$install_src" | grep -c 'Caddy.s HTTP/2 looks like Go net/http2')" "1"
+assert_contains "$install_src" 'use --nginx to avoid it'
+
+it "--h3 with Nginx warns that it is Caddy-only and ignored"
+assert_contains "$install_src" '"--h3 applies to Caddy only, ignored for Nginx"'
+assert_contains "$install_src" 'WEB_SERVER" = "nginx" ] && [ "${ENABLE_H3:-false}" = true ]'
 
 it "the template download is skipped in api-stub mode"
 assert_contains "$install_src" 'installed_template="API stub (401)"'

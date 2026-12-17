@@ -471,13 +471,38 @@ assert_eq "$(printf '%s\n' "$tpl_ext_depths" | grep -c '^1 redir' || true)" "0"
 assert_contains "$tpl_ext_depths" "1 log {"
 assert_contains "$tpl_ext_depths" "2 root * /var/www/html"
 
-it "external api-stub: ACME handle first, respond only inside a handle, log off at site level"
+it "external api-stub: ACME handle first, the redirect only inside a handle, log off at site level"
 acme_line=$(printf '%s\n' "$stub_ext_depths" | grep -n 'handle /.well-known/acme-challenge/\* {' | head -1 | cut -d: -f1)
 stub_handle=$(printf '%s\n' "$stub_ext_depths" | grep -n '^1 handle {' | head -1 | cut -d: -f1)
 assert_eq "$([ -n "$acme_line" ] && [ -n "$stub_handle" ] && [ "$acme_line" -lt "$stub_handle" ] && echo ordered)" "ordered"
-assert_eq "$(printf '%s\n' "$stub_ext_depths" | grep -c '^1 respond' || true)" "0"
-assert_contains "$stub_ext_depths" '2 respond `'"$API_STUB_BODY"'` 401'
+assert_eq "$(printf '%s\n' "$stub_ext_depths" | grep -c '^1 \(respond\|redir\)' || true)" "0"
+assert_contains "$stub_ext_depths" "2 redir https://{\$SELF_STEAL_DOMAIN}{uri} permanent"
+assert_not_contains "$stub_ext_depths" "401"
 assert_contains "$stub_ext_depths" "1 log off"
+
+it "the ACME route rewrite touches only the domain site: the :80 catch-all keeps its plain redirect"
+for cf in "$tpl_ext" "$stub_ext"; do
+    catchall=$(sed -n '/^:80 {/,/^}/p' "$cf")
+    assert_contains "$catchall" "	redir https://{host}{uri} permanent"
+    assert_not_contains "$catchall" "acme-challenge"
+    assert_not_contains "$catchall" "handle"
+done
+
+it "no :80 site of any Caddyfile answers 204 or 401 (templates and stub, auto/manual/external SSL)"
+for combo in "template auto" "template manual" "template external" "api-stub auto" "api-stub manual" "api-stub external"; do
+    set -- $combo; render_caddy "$1" "$2"
+    cf="$APP_DIR/Caddyfile"
+    port80=$(sed -n '/^:80 {/,/^}/p' "$cf"; sed -n '/^http:\/\/{\$SELF_STEAL_DOMAIN} {/,/^}/p' "$cf")
+    assert_contains "$port80" "redir https://{host}{uri} permanent"
+    assert_contains "$port80" "redir @nohost https://{\$SELF_STEAL_DOMAIN}{uri} permanent"
+    assert_contains "$port80" "redir https://{\$SELF_STEAL_DOMAIN}{uri} permanent"
+    assert_not_contains "$port80" "respond"
+    assert_not_contains "$port80" "401"
+done
+
+it "the template :{\$SELF_STEAL_PORT} catch-all still answers 204"
+render_caddy template auto
+assert_contains "$(sed -n '/^:{\$SELF_STEAL_PORT} {/,/^}/p' "$APP_DIR/Caddyfile")" "respond 204"
 
 it "the external Caddyfiles still pin the shared certificate and stay valid in shape"
 assert_contains "$(cat "$tpl_ext")" "tls /etc/caddy/ssl/fullchain.crt /etc/caddy/ssl/private.key"
@@ -491,12 +516,12 @@ for combo in "template auto" "template manual" "api-stub auto" "api-stub manual"
 done > "$SANDBOX/acme-counts"
 assert_eq "$(sort -u "$SANDBOX/acme-counts" | tr '\n' ' ')" "0 "
 
-it "non-external Caddyfiles are byte-identical to the previous release"
+it "non-external Caddyfiles are byte-identical to the known render (3.1.0: port 80 redirects instead of 204/401)"
 render_caddy template auto;  h1=$(hash_of "$APP_DIR/Caddyfile")
 render_caddy template manual; h2=$(hash_of "$APP_DIR/Caddyfile")
 render_caddy api-stub auto;  h3=$(hash_of "$APP_DIR/Caddyfile")
 render_caddy api-stub manual; h4=$(hash_of "$APP_DIR/Caddyfile")
-assert_eq "$h1 $h2 $h3 $h4" "b0c2ca0a46a43ef9a2bb92fcef3482d7213a162136d38c80d7150d474c7a8833 2b2f4e391b27cfd62ad55e8c449b2e6b112bead5dbb1e2aabe7fd727dbdaa28b fc8c5f8aa8b1113a57abf1caa753e707603cee12efba5168b5425892281fb3bb 1bf4d6cd2d7f31e33c81b942b66be0ad9c80d98906b134650ec2701ee778f36c"
+assert_eq "$h1 $h2 $h3 $h4" "f839e125b6d938944e6014d7bf61aa75a2032ba4efc23cfb53b483d8b83e1bb3 2ce7657bfeb9f3774d15939c09e15573ab5aec8c69dea9816fc1f1858507631e 0eb364b7d561e3c22912548c41b4daabecc624c03e7098ad7eee5a678d214058 0e82975f889082406244e1398dd53a794a8bd866e21802096eb6d00ddefb9ed6"
 
 # --- create_caddy_config in external-cert mode ---------------------------------
 it "external Caddy creation never calls acme.sh, writes the bootstrap certificate and mounts the shared dir"
@@ -545,6 +570,13 @@ for content in template api-stub; do
             assert_eq "$([ -n "$acme_ln" ] && [ -n "$root_ln" ] && [ "$acme_ln" -lt "$root_ln" ] && echo ordered)" "ordered"
             assert_contains "$(sed -n "${acme_ln},$((acme_ln + 5))p" "$conf")" "root /var/www/html;"
             assert_contains "$(sed -n "${acme_ln},$((acme_ln + 5))p" "$conf")" "open_file_cache off;"
+
+            it "$label: port 80 redirects to HTTPS (301) and never answers 204/401"
+            http80=$(awk '/^server \{/ { n++ } n == 1 { print }' "$conf")
+            assert_contains "$http80" "listen 80 default_server;"
+            assert_contains "$http80" 'return 301 https://$host$request_uri;'
+            assert_not_contains "$http80" "401"
+            assert_not_contains "$http80" "204"
 
             it "$label: the webroot is mounted read-only, acme.sh is never called and a bootstrap certificate exists"
             assert_contains "$(cat "$APP_DIR/docker-compose.yml")" ":/var/www/html:ro"
@@ -890,6 +922,7 @@ check_running_as_root() { :; }
 stop_services() { :; }
 APP_NAME=selfsteal-test
 unset -f show_ssl_certificate_info 2>/dev/null
+detect_existing_installation() { DETECT_SEEN="$WEB_SERVER"; }   # records the reset default
 it "uninstall removes the domain from acme.sh (--remove -d d --ecc) and leaves the crontab alone"
 mk_install nginx '# EXTERNAL_CERT=true
 '
@@ -929,6 +962,16 @@ mk_install nginx
 owned_conf "$ACME_HOME/ex.test_ecc" ex.test "$APP_DIR/ssl/fullchain.crt"
 uninstall_command <<< "n" >/dev/null 2>&1
 assert_eq "$([ -d "$APP_DIR" ] && echo kept)/$(grep -c -- '--remove' "$ACME_LOG" || true)" "kept/0"
+
+it "uninstalling Caddy from the menu forgets it: the target goes back to the default (Nginx)"
+mk_install caddy; WEB_SERVER_EXPLICIT=false DETECT_SEEN=""
+uninstall_command <<< "y" >/dev/null 2>&1
+assert_eq "$WEB_SERVER/$DETECT_SEEN" "nginx/nginx"
+it "a server chosen by flag stays selected after the uninstall"
+mk_install caddy; WEB_SERVER_EXPLICIT=true DETECT_SEEN=""
+uninstall_command <<< "y" >/dev/null 2>&1
+assert_eq "$WEB_SERVER/$DETECT_SEEN" "caddy/"
+WEB_SERVER_EXPLICIT=false
 
 # --- T19: --acme-port ------------------------------------------------------------
 it "--acme-port=8443 (and the two-word form) is accepted with a deprecation warning, help says deprecated"
