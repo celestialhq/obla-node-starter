@@ -1,0 +1,7037 @@
+#!/usr/bin/env bash
+# ╔════════════════════════════════════════════════════════════════╗
+# ║  Selfsteal - Web Server for Reality Traffic Masking           ║
+# ║  Supports: Caddy and Nginx (asked on install, or by flag)     ║
+# ║                                                                ║
+# ║  Project: celestialhq/obla-node-starter                        ║
+# ║  Based on remnawave-scripts by DigneZzZ (MIT)                  ║
+# ║  License: MIT                                                  ║
+# ╚════════════════════════════════════════════════════════════════╝
+# VERSION=3.0.0
+
+SCRIPT_VERSION="3.0.0"
+
+# Handle @ prefix for consistency with other scripts
+if [ $# -gt 0 ] && [ "$1" = "@" ]; then
+    shift
+fi
+
+# Debug mode - set via --debug flag
+DEBUG_MODE=false
+SCRIPT_URL="https://raw.githubusercontent.com/celestialhq/obla-node-starter/main/selfsteal.sh"
+UPDATE_URL="$SCRIPT_URL"
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --debug)
+            DEBUG_MODE=true
+            echo "🔧 DEBUG MODE ENABLED"
+            shift
+        ;;
+        --source)
+           if [[ -n "$2" && "$2" =~ selfsteal\.sh$ ]]; then
+               SCRIPT_URL="$2"
+               shift 2
+           else
+               echo "Error: --source parameter must be a URL to a selfsteal.sh file."
+               exit 1
+           fi
+        ;;
+        *)
+            break
+        ;;
+    esac
+done
+
+# Only enable strict mode if not debugging
+if [ "$DEBUG_MODE" = true ]; then
+    set -u  # Only undefined variables
+    # Trap errors to show where they occur
+    trap 'echo "❌ ERROR at line $LINENO: $BASH_COMMAND (exit code: $?)"' ERR
+else
+    set -euo pipefail
+fi
+
+# ACME Configuration
+# Ensure HOME is set correctly (important for sudo)
+[ -z "$HOME" ] && HOME=$(getent passwd "$(id -u)" | cut -d: -f6)
+[ "$(id -u)" = "0" ] && HOME="/root"
+ACME_HOME="$HOME/.acme.sh"
+ACME_INSTALL_URL="https://get.acme.sh"
+# Certificates are issued and renewed by acme.sh with HTTP-01 through a webroot that the
+# web server itself serves on port 80 ($HTML_DIR/.well-known/acme-challenge). No port
+# redirects are involved: nothing touches port 443 (it belongs to Xray).
+# --acme-port is a deprecated no-op kept so old command lines keep working.
+ACME_PORT_DEPRECATED=""
+# Organisation of the temporary self-signed certificate that lets the web server start
+# before acme.sh has issued the real one (see write_bootstrap_cert).
+ACME_BOOTSTRAP_ORG="selfsteal-bootstrap"
+# Port 80 reachability probe before issuing: tries x delay (seconds)
+ACME_PREFLIGHT_TRIES=10
+ACME_PREFLIGHT_DELAY=1
+# TLDs that Let's Encrypt refuses as an account contact domain
+ACME_RESERVED_TLDS="local localdomain localhost lan home internal intranet corp private invalid test example onion arpa"
+# Set when the CA rejects something that retrying cannot fix
+ACME_FATAL_ERROR=""
+
+# Force mode - skip DNS validation and interactive prompts
+FORCE_MODE=false
+FORCE_DOMAIN=""
+FORCE_PORT=""
+FORCE_TEMPLATE=""
+
+# Settings given on the command line win over the values remembered from a previous
+# install (see apply_previous_install_settings).
+CONTENT_MODE_EXPLICIT=false
+TROJAN_FALLBACK_EXPLICIT=false
+EXTERNAL_CERT_EXPLICIT=false
+ACME_SERVER_EXPLICIT=false
+REMNANODE_CONTAINER_EXPLICIT=false
+
+# Content mode: "template" (website template) or "api-stub" (JSON 401 response)
+CONTENT_MODE="template"
+API_STUB_BODY='{"error":"unauthorized","message":"missing or invalid credentials"}'
+
+# Manual SSL certificate paths (for wildcard/custom certs)
+MANUAL_SSL_CERT=""
+MANUAL_SSL_KEY=""
+
+# Trojan fallback: plain-HTTP masking site on 127.0.0.1:TROJAN_FALLBACK_PORT
+TROJAN_FALLBACK=false
+TROJAN_FALLBACK_PORT=7077
+
+# External-cert mode: acme.sh issues ONE certificate that is consumed by the web server
+# AND mounted read-only into the remnanode container (trojan/TLS inbounds).
+# SHARED_SSL_BASE and REMNANODE_CERT_MOUNT_TARGET MUST equal remnanode.sh's
+# SHARED_SSL_BASE / CERT_MOUNT_TARGET.
+EXTERNAL_CERT=false
+REMNANODE_CONTAINER="remnanode"                  # container restarted on cert renewal
+SHARED_SSL_BASE="/opt/remnawave/shared-ssl"      # <base>/<domain>/{fullchain.crt,private.key}
+REMNANODE_CERT_MOUNT_TARGET="/etc/ssl/selfsteal" # in-container mount target
+ACME_SERVER="letsencrypt"                        # --staging => letsencrypt_test
+
+# Web Server Selection (caddy or nginx)
+WEB_SERVER="caddy"
+WEB_SERVER_EXPLICIT=false
+WEB_SERVER_CONFIG_FILE=""
+
+# HTTP/3 (QUIC) for Caddy — DISABLED by default.
+# Reality forwards TCP only; advertising/serving QUIC on a TCP-only dest
+# is a needless fingerprint. Enable explicitly with --h3 / --quic if wanted.
+ENABLE_H3=false
+
+# Per-install template mutation (anti-fingerprint) — ENABLED by default.
+# Makes each install byte-unique (title/brand/colors/noise) and strips known
+# provenance leaks (README, beacons, placeholder manifest). Disable: --no-randomize
+RANDOMIZE_TEMPLATE=true
+
+# Socket Configuration (nginx only)
+# By default uses Unix socket for better performance
+# Use --tcp flag to switch to TCP port
+USE_SOCKET=true
+SOCKET_MODE_FLAG=""   # "--tcp"/"--socket" when given; warned about if Caddy is used
+SOCKET_PATH="/dev/shm/nginx.sock"
+
+# Docker Configuration (will be set based on web server)
+CONTAINER_NAME=""
+VOLUME_PREFIX=""
+CADDY_VERSION="2.11.4"
+NGINX_VERSION="1.30.7-alpine"
+
+# Paths Configuration (initialized by init_web_server_config)
+APP_NAME="selfsteal"
+APP_DIR=""
+HTML_DIR=""
+LOG_FILE="/var/log/selfsteal.log"
+
+# Default Settings
+DEFAULT_PORT="9443"
+
+# Template Registry (id:folder:emoji:name)
+declare -A TEMPLATE_FOLDERS=(
+    ["1"]="10gag"
+    ["2"]="convertit"
+    ["3"]="converter"
+    ["4"]="downloader"
+    ["5"]="filecloud"
+    ["6"]="games-site"
+    ["7"]="modmanager"
+    ["8"]="speedtest"
+    ["9"]="YouTube"
+    ["10"]="503-1"
+    ["11"]="503-2"
+)
+
+declare -A TEMPLATE_NAMES=(
+    ["1"]="😂 10gag - Сайт мемов"
+    ["2"]="📁 Convertit - Конвертер файлов"
+    ["3"]="🎬 Converter - Видеостудия-конвертер"
+    ["4"]="⬇️ Downloader - Даунлоадер"
+    ["5"]="☁️ FileCloud - Облачное хранилище"
+    ["6"]="🎮 Games-site - Ретро игровой портал"
+    ["7"]="🛠️ ModManager - Мод-менеджер для игр"
+    ["8"]="🚀 SpeedTest - Спидтест"
+    ["9"]="📺 YouTube - Видеохостинг с капчей"
+    ["10"]="⚠️ 503 Error - Страница ошибки v1"
+    ["11"]="⚠️ 503 Error - Страница ошибки v2"
+)
+
+# Color definitions
+readonly RED='\033[0;31m'
+readonly GREEN='\033[0;32m'
+readonly YELLOW='\033[1;33m'
+readonly BLUE='\033[0;34m'
+readonly PURPLE='\033[0;35m'
+readonly CYAN='\033[0;36m'
+readonly WHITE='\033[1;37m'
+readonly GRAY='\033[0;37m'
+readonly NC='\033[0m' # No Color
+
+# Logging functions
+log_info() {
+    echo -e "${WHITE}ℹ️  $*${NC}"
+    echo "[$(date '+%Y-%m-%d %H:%M:%S')] [INFO] $*" >> "$LOG_FILE" 2>/dev/null || true
+}
+
+log_success() {
+    echo -e "${GREEN}✅ $*${NC}"
+    echo "[$(date '+%Y-%m-%d %H:%M:%S')] [SUCCESS] $*" >> "$LOG_FILE" 2>/dev/null || true
+}
+
+log_warning() {
+    echo -e "${YELLOW}⚠️  $*${NC}"
+    echo "[$(date '+%Y-%m-%d %H:%M:%S')] [WARNING] $*" >> "$LOG_FILE" 2>/dev/null || true
+}
+
+log_error() {
+    echo -e "${RED}❌ $*${NC}" >&2
+    echo "[$(date '+%Y-%m-%d %H:%M:%S')] [ERROR] $*" >> "$LOG_FILE" 2>/dev/null || true
+}
+
+# Error handler
+cleanup_on_error() {
+    local exit_code=$?
+    if [ $exit_code -ne 0 ]; then
+        log_error "Script terminated with error code: $exit_code"
+    fi
+}
+trap cleanup_on_error EXIT
+
+# Safe directory creation
+create_dir_safe() {
+    local dir="$1"
+    if [ ! -d "$dir" ]; then
+        mkdir -p "$dir" || { log_error "Failed to create directory: $dir"; return 1; }
+    fi
+    return 0
+}
+
+# ============================================
+# Docker image acquisition (Docker Hub rate-limit / RU-block resilient)
+# ============================================
+# Mirrors tried (in order) when a direct Docker Hub pull fails:
+#   - mirror.gcr.io        Google's pull-through cache of Docker Hub library
+#                          images. Trusted, RU-reachable, and pulls do NOT count
+#                          against Docker Hub rate limits. Tried first.
+#   - the rest             RU-reachable community mirrors, last resort only
+#                          (logged when used — they could substitute images).
+# Each mirror image is re-tagged to the bare reference (caddy:TAG / nginx:TAG)
+# so the unchanged docker-compose `image:` and `docker run ... validate` reuse
+# the local image with no further registry I/O.
+DOCKER_HUB_MIRRORS=("mirror.gcr.io" "dockerhub.timeweb.cloud" "huecker.io" "cr.yandex/mirror")
+
+# ensure_image <bare-ref>   e.g. caddy:2.11.4  or  nginx:1.30.7-alpine
+# Guarantees the bare ref exists locally. Returns 0 on success, 1 if the image
+# cannot be obtained from Docker Hub or any mirror.
+ensure_image() {
+    local ref="$1"
+    local repo="${ref%%:*}"
+    local tag="${ref##*:}"
+
+    # 0) Already present locally — nothing to do (idempotent, no network).
+    if docker image inspect "$ref" >/dev/null 2>&1; then
+        return 0
+    fi
+
+    log_info "Fetching Docker image: $ref"
+
+    # 1) Direct pull — Docker Hub, or via `docker login` creds / daemon.json mirror.
+    local out
+    if out=$(docker pull "$ref" 2>&1); then
+        return 0
+    fi
+
+    # Only fall back to mirrors for registry/rate-limit/network problems.
+    if echo "$out" | grep -qiE 'pull rate limit|unauthenticated pull|toomanyrequests|error from registry|manifest unknown|manifest for .* not found|not found: manifest|no such host|connection refused|i/o timeout|timeout exceeded|tls handshake|denied|forbidden'; then
+        log_warning "Direct pull of $ref failed (Docker Hub rate limit or block). Trying mirrors..."
+    else
+        log_error "docker pull failed for $ref:"
+        echo "$out" | tail -3
+        return 1
+    fi
+
+    # 2) Mirror fallback: pull via explicit registry path, then retag to bare ref.
+    local mirror src
+    for mirror in "${DOCKER_HUB_MIRRORS[@]}"; do
+        if [ "$mirror" = "cr.yandex/mirror" ]; then
+            src="$mirror/$repo:$tag"          # Yandex: no /library segment
+        else
+            src="$mirror/library/$repo:$tag"
+        fi
+        if docker pull "$src" >/dev/null 2>&1; then
+            if docker tag "$src" "$ref" >/dev/null 2>&1; then
+                docker rmi "$src" >/dev/null 2>&1 || true
+                if [ "$mirror" = "mirror.gcr.io" ]; then
+                    log_success "Image obtained via $mirror (Google cache): $ref"
+                else
+                    log_warning "Image obtained via fallback mirror '$mirror': $ref"
+                fi
+                return 0
+            fi
+        fi
+    done
+
+    log_error "Could not obtain image $ref from Docker Hub or any mirror."
+    echo -e "${GRAY}   Options:${NC}"
+    echo -e "${GRAY}     • docker login                                  # raises the pull limit${NC}"
+    echo -e "${GRAY}     • add a registry mirror to /etc/docker/daemon.json, then: systemctl restart docker${NC}"
+    echo -e "${GRAY}     • retry later (Docker Hub anonymous limit resets in ~6h)${NC}"
+    return 1
+}
+
+# Ensure the image for the currently selected web server is present locally.
+ensure_runtime_image() {
+    if [ "$WEB_SERVER" = "nginx" ]; then
+        ensure_image "nginx:${NGINX_VERSION}"
+    else
+        ensure_image "caddy:${CADDY_VERSION}"
+    fi
+}
+
+report_nginx_version() {
+    [[ "$WEB_SERVER" == nginx && -f "$APP_DIR/docker-compose.yml" ]] || return 0
+
+    local output image major minor patch
+    local version_pattern='^nginx version: nginx/([0-9]{1,4})\.([0-9]{1,4})\.([0-9]{1,4})([[:space:]]|$)'
+    if output=$(docker exec "$CONTAINER_NAME" nginx -v 2>&1) &&
+        [[ "$output" =~ $version_pattern ]]; then
+        printf '   NGINX version: %s.%s.%s\n' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}"
+        major=$((10#${BASH_REMATCH[1]}))
+        minor=$((10#${BASH_REMATCH[2]}))
+        patch=$((10#${BASH_REMATCH[3]}))
+
+        # The stable fix does not cover mainline 1.31.0 through 1.31.8.
+        if (( major < 1 || (major == 1 &&
+            (minor < 30 || (minor == 30 && patch < 7) || (minor == 31 && patch < 9))) )); then
+            echo -e "${YELLOW}⚠️  NGINX is below the nginx2root security fixes (stable 1.30.7, mainline 1.31.9).${NC}"
+            printf '   Set the nginx service image to nginx:%s in %s/docker-compose.yml and recreate the container.\n' \
+                "$NGINX_VERSION" "$APP_DIR"
+        fi
+        return 0
+    fi
+
+    echo -e "${YELLOW}⚠️  Could not verify the NGINX binary version in $CONTAINER_NAME.${NC}"
+    if image=$(docker container inspect --format '{{.Config.Image}}' "$CONTAINER_NAME" 2>/dev/null) &&
+        [ -n "$image" ]; then
+        printf '   Container image: %s\n' "$image"
+    elif image=$(cd "$APP_DIR" && docker compose config --images nginx 2>/dev/null) && [ -n "$image" ]; then
+        printf '   Configured image: %s\n' "$image"
+    fi
+}
+
+# ============================================
+# ACME SSL Certificate Functions
+# ============================================
+
+# Check if acme.sh is installed
+check_acme_installed() {
+    if [ -f "$ACME_HOME/acme.sh" ]; then
+        return 0
+    fi
+    return 1
+}
+
+# Build the ACME account contact address for a domain.
+# The certificate domain is by definition a real registrable name, so it is
+# always an address Let's Encrypt accepts. Empty output means "no contact".
+acme_account_email() {
+    local domain="${1:-}"
+    domain="${domain#\*.}"   # *.example.com -> example.com
+    if [ -n "$domain" ]; then
+        echo "admin@$domain"
+    fi
+}
+
+# Validate an address for use as an ACME account contact.
+# Let's Encrypt rejects contacts whose domain has no valid public suffix, e.g.
+# the "user35123@debian.debian" addresses older versions built from `hostname -f`.
+acme_email_is_valid() {
+    local email="${1:-}"
+    [ -n "$email" ] || return 1
+
+    # Shape: local-part@domain.tld
+    if ! [[ "$email" =~ ^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]]; then
+        return 1
+    fi
+
+    local local_part="${email%@*}"
+    local domain_part="${email#*@}"
+    local tld lower_tld reserved
+    tld="${domain_part##*.}"
+    lower_tld=$(printf '%s' "$tld" | tr 'A-Z' 'a-z')
+
+    for reserved in $ACME_RESERVED_TLDS; do
+        if [ "$lower_tld" = "$reserved" ]; then
+            return 1
+        fi
+    done
+
+    # Built from the machine hostname (debian.debian, srv1.localdomain, ...)
+    local host_fqdn host_short
+    host_fqdn=$(hostname -f 2>/dev/null || echo "")
+    host_short=$(hostname 2>/dev/null || echo "")
+    if [ -n "$host_fqdn" ] && [ "$domain_part" = "$host_fqdn" ]; then
+        return 1
+    fi
+    if [ -n "$host_short" ] && [ "$domain_part" = "$host_short" ]; then
+        return 1
+    fi
+
+    # Signature of the old generator: user<5 digits>@<single-word-ish host>
+    if [[ "$local_part" =~ ^user[0-9]{5}$ ]] && [ "${domain_part%%.*}" = "${domain_part##*.}" ]; then
+        return 1
+    fi
+
+    return 0
+}
+
+# Repair an unusable ACME account contact left behind by earlier versions.
+# Upstream issue DigneZzZ/remnawave-scripts#47
+ensure_valid_acme_account() {
+    local domain="${1:-}"
+    local conf="$ACME_HOME/account.conf"
+
+    check_acme_installed || return 0
+
+    local current_email=""
+    if [ -f "$conf" ]; then
+        current_email=$(grep -m1 "^ACCOUNT_EMAIL=" "$conf" 2>/dev/null | cut -d'=' -f2- | tr -d "'\"" )
+    fi
+
+    if acme_email_is_valid "$current_email"; then
+        [ "$DEBUG_MODE" = true ] && echo "DEBUG: ACME account email '$current_email' looks valid"
+        return 0
+    fi
+
+    local new_email
+    new_email=$(acme_account_email "$domain")
+
+    if [ -n "$new_email" ]; then
+        log_warning "ACME account email is not usable${current_email:+ ($current_email)}, replacing with $new_email"
+    else
+        log_warning "ACME account email is not usable${current_email:+ ($current_email)}, registering without a contact"
+    fi
+
+    # Rewrite ACCOUNT_EMAIL (rewrite the file rather than sed -i, which is not
+    # portable and would silently leave the bad address in place)
+    local tmp_conf="${conf}.tmp.$$"
+    if [ -f "$conf" ]; then
+        grep -v "^ACCOUNT_EMAIL=" "$conf" > "$tmp_conf" 2>/dev/null || true
+    else
+        : > "$tmp_conf"
+    fi
+    if [ -n "$new_email" ]; then
+        echo "ACCOUNT_EMAIL='$new_email'" >> "$tmp_conf"
+    fi
+    if ! mv "$tmp_conf" "$conf"; then
+        rm -f "$tmp_conf" 2>/dev/null || true
+        log_error "Could not update $conf"
+        return 1
+    fi
+    chmod 600 "$conf" 2>/dev/null || true
+
+    # Drop the account cached under the rejected contact so acme.sh registers
+    # a fresh one instead of replaying the same failure (only the CA in use)
+    case "$ACME_SERVER" in
+        letsencrypt) rm -rf "$ACME_HOME/ca/acme-v02.api.letsencrypt.org" 2>/dev/null || true ;;
+        letsencrypt_test) rm -rf "$ACME_HOME/ca/acme-staging-v02.api.letsencrypt.org" 2>/dev/null || true ;;
+    esac
+
+    # Register up front, so a contact problem is reported here instead of
+    # being buried in the certificate issuance output
+    local reg_args=(--register-account --server "$ACME_SERVER")
+    [ -n "$new_email" ] && reg_args+=(-m "$new_email")
+
+    local reg_output="" reg_code=0
+    reg_output=$("$ACME_HOME/acme.sh" "${reg_args[@]}" 2>&1) || reg_code=$?
+
+    if [ $reg_code -eq 0 ]; then
+        log_success "ACME account registered"
+        return 0
+    fi
+
+    log_error "Failed to register ACME account with the CA ($ACME_SERVER)"
+    echo "$reg_output" | tail -10
+    return 1
+}
+
+# acme.sh's installer refuses to run without crontab (it wants a renewal
+# job) and setup_ssl_auto_renewal() writes the crontab itself, so cron must
+# exist before acme.sh is touched. Needed whenever acme.sh owns the certificate (Nginx
+# auto-SSL and Caddy external-cert); plain Caddy does its own ACME.
+# Returns 0 when crontab is usable, 1 otherwise.
+ensure_cron_installed() {
+    if command -v crontab >/dev/null 2>&1 || command -v fcrontab >/dev/null 2>&1; then
+        return 0
+    fi
+
+    log_info "Installing cron (acme.sh needs it for certificate auto-renewal)..."
+    local installed=false
+    if command -v apt-get >/dev/null 2>&1; then
+        # A failed index refresh must not block the install (cron is in the base repo)
+        apt-get update -qq >/dev/null 2>&1 || true
+        if apt-get install -y -qq cron >/dev/null 2>&1; then
+            systemctl enable --now cron >/dev/null 2>&1 || service cron start >/dev/null 2>&1 || true
+            installed=true
+        fi
+    elif command -v dnf >/dev/null 2>&1; then
+        if dnf install -y -q cronie >/dev/null 2>&1; then
+            systemctl enable --now crond >/dev/null 2>&1 || service crond start >/dev/null 2>&1 || true
+            installed=true
+        fi
+    elif command -v yum >/dev/null 2>&1; then
+        if yum install -y -q cronie >/dev/null 2>&1; then
+            systemctl enable --now crond >/dev/null 2>&1 || service crond start >/dev/null 2>&1 || true
+            installed=true
+        fi
+    elif command -v pacman >/dev/null 2>&1; then
+        if pacman -S --noconfirm --needed --quiet cronie >/dev/null 2>&1; then
+            systemctl enable --now cronie >/dev/null 2>&1 || true
+            installed=true
+        fi
+    elif command -v apk >/dev/null 2>&1; then
+        if apk add --quiet cronie >/dev/null 2>&1; then
+            rc-update add cronie default >/dev/null 2>&1 || true
+            rc-service cronie start >/dev/null 2>&1 || true
+            installed=true
+        fi
+    fi
+
+    if [ "$installed" = true ] && command -v crontab >/dev/null 2>&1; then
+        log_success "cron installed and enabled"
+        return 0
+    fi
+
+    log_error "cron is not installed and could not be installed automatically"
+    echo -e "${GRAY}   acme.sh refuses to install without it. Install cron, then run the command again:${NC}"
+    if command -v apt-get >/dev/null 2>&1; then
+        echo -e "${CYAN}     apt-get install -y cron${NC}"
+    elif command -v dnf >/dev/null 2>&1; then
+        echo -e "${CYAN}     dnf install -y cronie${NC}"
+    elif command -v yum >/dev/null 2>&1; then
+        echo -e "${CYAN}     yum install -y cronie${NC}"
+    else
+        echo -e "${CYAN}     install the 'cron' / 'cronie' package of your distribution${NC}"
+    fi
+    return 1
+}
+
+# Install acme.sh
+# $1 - domain the certificate is for, used as the account contact domain
+install_acme() {
+    local domain="${1:-}"
+    log_info "Installing acme.sh..."
+    
+    # Disable exit on error and pipefail for this function
+    set +e
+    set +o pipefail 2>/dev/null || true
+    
+    [ "$DEBUG_MODE" = true ] && echo "DEBUG: Starting install_acme, ACME_HOME=$ACME_HOME"
+    
+    # Check for required dependencies
+    if ! command -v curl >/dev/null 2>&1; then
+        log_error "curl is required for acme.sh installation"
+        set -e
+        set -o pipefail 2>/dev/null || true
+        return 1
+    fi
+
+    # acme.sh --install exits 1 without crontab (unless --force), and the
+    # renewal job is written to crontab later on — check before the
+    # "already installed" shortcut so both paths are covered.
+    if ! ensure_cron_installed; then
+        [ "$DEBUG_MODE" = false ] && set -e
+        [ "$DEBUG_MODE" = false ] && set -o pipefail 2>/dev/null || true
+        return 1
+    fi
+    
+    # Check if already installed
+    if [ -f "$ACME_HOME/acme.sh" ]; then
+        log_success "acme.sh is already installed"
+        "$ACME_HOME/acme.sh" --set-default-ca --server letsencrypt >/dev/null 2>&1 || true
+        set -e
+        set -o pipefail 2>/dev/null || true
+        return 0
+    fi
+    
+    [ "$DEBUG_MODE" = true ] && echo "DEBUG: acme.sh not found at $ACME_HOME/acme.sh"
+    
+    # Account contact. Never derive it from the hostname: Let's Encrypt rejects
+    # domains without a valid public suffix (debian.debian, srv.localdomain, ...)
+    local acme_email
+    acme_email=$(acme_account_email "$domain")
+    
+    if [ -n "$acme_email" ]; then
+        echo -e "${GRAY}   Email: $acme_email${NC}"
+    else
+        echo -e "${GRAY}   Email: (none, account registered without a contact)${NC}"
+    fi
+    echo -e "${GRAY}   Downloading and installing acme.sh...${NC}"
+    
+    # Download script first, then execute (more reliable than pipe)
+    local temp_script="/tmp/acme_install_$$.sh"
+    local install_output=""
+    local install_exit_code=0
+    
+    [ "$DEBUG_MODE" = true ] && echo "DEBUG: Downloading from https://get.acme.sh to $temp_script"
+    
+    if curl -sS --connect-timeout 30 --max-time 60 https://get.acme.sh -o "$temp_script" 2>/dev/null; then
+        if [ -s "$temp_script" ]; then
+            echo -e "${GRAY}   Running acme.sh installer...${NC}"
+            [ "$DEBUG_MODE" = true ] && echo "DEBUG: Script size: $(wc -c < "$temp_script") bytes"
+            
+            if [ -n "$acme_email" ]; then
+                install_output=$(sh "$temp_script" email="$acme_email" 2>&1) || install_exit_code=$?
+            else
+                install_output=$(sh "$temp_script" 2>&1) || install_exit_code=$?
+            fi
+            echo -e "${GRAY}   Installer finished with code: $install_exit_code${NC}"
+            
+            [ "$DEBUG_MODE" = true ] && echo "DEBUG: Install output:"
+            [ "$DEBUG_MODE" = true ] && echo "$install_output"
+        else
+            echo -e "${YELLOW}   Downloaded script is empty${NC}"
+        fi
+    else
+        echo -e "${YELLOW}   Failed to download from get.acme.sh${NC}"
+    fi
+    rm -f "$temp_script"
+    
+    # Note: Don't source .bashrc directly - it contains 'return' for non-interactive shells
+    # which would terminate the entire script. Instead, just search for acme.sh in known paths.
+    
+    [ "$DEBUG_MODE" = true ] && echo "DEBUG: Checking for acme.sh at $ACME_HOME/acme.sh"
+    [ "$DEBUG_MODE" = true ] && echo "DEBUG: HOME=$HOME"
+    [ "$DEBUG_MODE" = true ] && { ls -la "$ACME_HOME/" 2>/dev/null || echo "DEBUG: $ACME_HOME does not exist"; }
+    
+    # Check multiple possible locations
+    local acme_found=false
+    for acme_path in "$ACME_HOME/acme.sh" "$HOME/.acme.sh/acme.sh" "/root/.acme.sh/acme.sh"; do
+        [ "$DEBUG_MODE" = true ] && echo "DEBUG: Checking $acme_path"
+        if [ -f "$acme_path" ]; then
+            ACME_HOME=$(dirname "$acme_path")
+            acme_found=true
+            [ "$DEBUG_MODE" = true ] && echo "DEBUG: Found at $acme_path, setting ACME_HOME=$ACME_HOME"
+            break
+        fi
+    done
+    
+    if [ "$acme_found" = true ]; then
+        log_success "acme.sh installed successfully"
+        
+        # Set default CA to Let's Encrypt
+        "$ACME_HOME/acme.sh" --set-default-ca --server letsencrypt >/dev/null 2>&1 || true
+        
+        [ "$DEBUG_MODE" = false ] && set -e
+        [ "$DEBUG_MODE" = false ] && set -o pipefail 2>/dev/null || true
+        return 0
+    fi
+    
+    # If first method failed, try git clone method
+    log_warning "First method failed, trying git clone method..."
+    
+    if command -v git >/dev/null 2>&1; then
+        local temp_dir="/tmp/acme_git_$$"
+        rm -rf "$temp_dir"
+        
+        echo -e "${GRAY}   Cloning acme.sh repository...${NC}"
+        if git clone --depth 1 https://github.com/acmesh-official/acme.sh.git "$temp_dir" 2>/dev/null; then
+            cd "$temp_dir" || true
+            echo -e "${GRAY}   Running installer from git...${NC}"
+            if [ -n "$acme_email" ]; then
+                install_output=$(./acme.sh --install -m "$acme_email" 2>&1) || install_exit_code=$?
+            else
+                install_output=$(./acme.sh --install 2>&1) || install_exit_code=$?
+            fi
+            echo -e "${GRAY}   Git installer finished with code: $install_exit_code${NC}"
+            [ "$DEBUG_MODE" = true ] && echo "DEBUG: Git install output: $install_output"
+            cd - >/dev/null || true
+            rm -rf "$temp_dir"
+            
+            # Note: Don't source .bashrc - it would terminate the script
+            # Just search for acme.sh in known paths below.
+            
+            # Check again in multiple locations
+            for acme_path in "$ACME_HOME/acme.sh" "$HOME/.acme.sh/acme.sh" "/root/.acme.sh/acme.sh"; do
+                if [ -f "$acme_path" ]; then
+                    ACME_HOME=$(dirname "$acme_path")
+                    log_success "acme.sh installed successfully via git"
+                    "$ACME_HOME/acme.sh" --set-default-ca --server letsencrypt >/dev/null 2>&1 || true
+                    [ "$DEBUG_MODE" = false ] && set -e
+                    [ "$DEBUG_MODE" = false ] && set -o pipefail 2>/dev/null || true
+                    return 0
+                fi
+            done
+        else
+            echo -e "${YELLOW}   Git clone failed${NC}"
+        fi
+        rm -rf "$temp_dir"
+    else
+        echo -e "${YELLOW}   Git not available for fallback${NC}"
+    fi
+    
+    log_error "Failed to install acme.sh"
+    if [ -n "${install_output:-}" ]; then
+        echo -e "${YELLOW}Installation output:${NC}"
+        echo "$install_output" | tail -20
+    fi
+    [ "$DEBUG_MODE" = false ] && set -e
+    [ "$DEBUG_MODE" = false ] && set -o pipefail 2>/dev/null || true
+    return 1
+}
+
+# ============================================
+# Remnanode Socket Integration Functions
+# ============================================
+
+# Check if container has /dev/shm volume mounted
+check_container_shm_volume() {
+    local container_name="$1"
+    
+    if ! docker inspect "$container_name" >/dev/null 2>&1; then
+        return 1
+    fi
+    
+    # Check if /dev/shm is mounted from host
+    if docker inspect "$container_name" --format '{{range .Mounts}}{{.Source}}:{{.Destination}} {{end}}' 2>/dev/null | grep -q "/dev/shm:/dev/shm"; then
+        return 0
+    fi
+    
+    # Also check Binds format
+    if docker inspect "$container_name" --format '{{json .HostConfig.Binds}}' 2>/dev/null | grep -q "/dev/shm:/dev/shm"; then
+        return 0
+    fi
+    
+    return 1
+}
+
+# Detect if remnanode was installed by our script
+detect_remnanode_installation() {
+    # Check standard path from remnanode.sh
+    if [ -f "/opt/remnanode/docker-compose.yml" ]; then
+        echo "/opt/remnanode"
+        return 0
+    fi
+    
+    # Try to find remnanode container and its compose file
+    if docker ps -a --format '{{.Names}}' 2>/dev/null | grep -q "^remnanode$"; then
+        # Check common paths
+        for path in "/opt/remnanode" "/root/remnanode" "/home/*/remnanode"; do
+            if [ -f "$path/docker-compose.yml" ]; then
+                echo "$path"
+                return 0
+            fi
+        done
+    fi
+    
+    return 1
+}
+
+# Check if /dev/shm volume is already configured in docker-compose.yml
+check_shm_in_compose() {
+    local compose_file="$1"
+    
+    # Check for uncommented /dev/shm mount
+    if grep -qE "^[[:space:]]*-[[:space:]]*/dev/shm:/dev/shm" "$compose_file"; then
+        echo "active"
+        return 0
+    fi
+    
+    # Check for commented /dev/shm mount
+    if grep -qE "^[[:space:]]*#.*-[[:space:]]*/dev/shm:/dev/shm" "$compose_file"; then
+        echo "commented"
+        return 0
+    fi
+    
+    echo "missing"
+    return 0
+}
+
+# Uncomment /dev/shm volume in docker-compose.yml
+uncomment_shm_volume() {
+    local compose_file="$1"
+    local backup_file="${compose_file}.backup.$(date +%Y%m%d_%H%M%S)"
+    
+    # Create backup
+    cp "$compose_file" "$backup_file"
+    log_info "Created backup: $backup_file"
+    
+    # First, check if 'volumes:' is also commented and uncomment it
+    if grep -qE "^[[:space:]]*#[[:space:]]*volumes:" "$compose_file"; then
+        sed -i 's|^[[:space:]]*#[[:space:]]*\(volumes:\)|    \1|' "$compose_file"
+    fi
+    
+    # Then uncomment the /dev/shm line
+    sed -i 's|^[[:space:]]*#[[:space:]]*\(-[[:space:]]*/dev/shm:/dev/shm.*\)|      \1|' "$compose_file"
+    
+    # Validate the modified compose file
+    if docker compose -f "$compose_file" config >/dev/null 2>&1; then
+        log_success "Uncommented /dev/shm volume in docker-compose.yml"
+        return 0
+    else
+        log_error "Failed to validate modified docker-compose.yml, restoring backup"
+        mv "$backup_file" "$compose_file"
+        return 1
+    fi
+}
+
+# Add /dev/shm volume to docker-compose.yml
+add_shm_volume_to_compose() {
+    local compose_file="$1"
+    local backup_file="${compose_file}.backup.$(date +%Y%m%d_%H%M%S)"
+    
+    # First check current state
+    local shm_state=$(check_shm_in_compose "$compose_file")
+    
+    case "$shm_state" in
+        "active")
+            log_success "/dev/shm volume is already configured"
+            return 0
+            ;;
+        "commented")
+            log_info "Found commented /dev/shm volume, uncommenting..."
+            uncomment_shm_volume "$compose_file"
+            return $?
+            ;;
+        "missing")
+            log_info "Adding /dev/shm volume to docker-compose.yml..."
+            ;;
+    esac
+    
+    # Create backup
+    cp "$compose_file" "$backup_file"
+    log_info "Created backup: $backup_file"
+    
+    # Check if volumes section exists (uncommented)
+    if grep -qE "^[[:space:]]+volumes:" "$compose_file"; then
+        # Volumes section exists - add /dev/shm after it
+        sed -i '/^[[:space:]]*volumes:/a\      - /dev/shm:/dev/shm' "$compose_file"
+    # Check if volumes section exists but commented
+    elif grep -qE "^[[:space:]]*#[[:space:]]*volumes:" "$compose_file"; then
+        # Uncomment volumes and add /dev/shm
+        sed -i 's|^[[:space:]]*#[[:space:]]*\(volumes:\)|\    \1|' "$compose_file"
+        sed -i '/^[[:space:]]*volumes:/a\      - /dev/shm:/dev/shm' "$compose_file"
+    else
+        # No volumes section - add it before network_mode or restart
+        if grep -q "^[[:space:]]*network_mode:" "$compose_file"; then
+            sed -i '/^[[:space:]]*network_mode:/i\    volumes:\n      - /dev/shm:/dev/shm' "$compose_file"
+        elif grep -q "^[[:space:]]*restart:" "$compose_file"; then
+            sed -i '/^[[:space:]]*restart:/i\    volumes:\n      - /dev/shm:/dev/shm' "$compose_file"
+        else
+            # Append at the end of service definition
+            echo "    volumes:" >> "$compose_file"
+            echo "      - /dev/shm:/dev/shm" >> "$compose_file"
+        fi
+    fi
+    
+    # Validate the modified compose file
+    if docker compose -f "$compose_file" config >/dev/null 2>&1; then
+        log_success "docker-compose.yml updated successfully"
+        return 0
+    else
+        log_error "Failed to validate modified docker-compose.yml, restoring backup"
+        mv "$backup_file" "$compose_file"
+        return 1
+    fi
+}
+
+# Mount the shared certificate into remnanode so trojan/TLS inbounds can read it.
+# In-container mount target (REMNANODE_CERT_MOUNT_TARGET) MUST match remnanode.sh's
+# CERT_MOUNT_TARGET.
+configure_remnanode_cert_volume() {
+    local shared_dir="$1"   # host dir holding fullchain.crt + private.key
+
+    echo
+    echo -e "${CYAN}🔐 Wiring shared certificate into remnanode (trojan)${NC}"
+    echo -e "${GRAY}───────────────────────────────────────${NC}"
+    echo -e "${GRAY}   Cert dir (host): ${WHITE}$shared_dir${NC}"
+
+    # Prefer the installed remnanode CLI; it owns the idempotent compose editing.
+    if command -v remnanode >/dev/null 2>&1; then
+        echo -e "${GRAY}   Detected 'remnanode' CLI, mounting the certificate volume...${NC}"
+        if remnanode enable-cert-volume --cert-dir "$shared_dir"; then
+            log_success "remnanode mounted the shared certificate"
+        else
+            log_warning "remnanode enable-cert-volume did not complete; run it manually:"
+            echo -e "${WHITE}     sudo remnanode enable-cert-volume --cert-dir $shared_dir${NC}"
+        fi
+    else
+        echo -e "${YELLOW}   'remnanode' CLI not found on this host.${NC}"
+        echo -e "${GRAY}   Run this on the node to mount the certificate for trojan:${NC}"
+        echo -e "${WHITE}     sudo remnanode enable-cert-volume --cert-dir $shared_dir${NC}"
+    fi
+
+    echo
+    echo -e "${WHITE}📋 Trojan inbound certificate paths (inside the remnanode container):${NC}"
+    echo -e "${CYAN}     certificateFile: ${REMNANODE_CERT_MOUNT_TARGET}/fullchain.crt${NC}"
+    echo -e "${CYAN}     keyFile:         ${REMNANODE_CERT_MOUNT_TARGET}/private.key${NC}"
+}
+
+# Configure remnanode for socket access
+configure_remnanode_socket() {
+    echo
+    echo -e "${CYAN}🔍 Checking Xray/Remnanode Socket Configuration${NC}"
+    echo -e "${GRAY}───────────────────────────────────────${NC}"
+    
+    # Only relevant for socket mode
+    if [ "$USE_SOCKET" != true ]; then
+        echo -e "${GRAY}   ℹ️  TCP mode - socket configuration not needed${NC}"
+        return 0
+    fi
+    
+    # Find containers that might need socket access
+    local xray_containers=$(docker ps --format '{{.Names}}' 2>/dev/null | grep -E "remnanode|xray|marzban" || true)
+    
+    if [ -z "$xray_containers" ]; then
+        echo -e "${GRAY}   ℹ️  No Xray containers detected${NC}"
+        echo -e "${GRAY}   When you install Xray, ensure /dev/shm is mounted${NC}"
+        return 0
+    fi
+    
+    for container in $xray_containers; do
+        echo -e "${GRAY}   Checking container: ${WHITE}$container${NC}"
+        
+        if check_container_shm_volume "$container"; then
+            echo -e "${GREEN}   ✅ $container has /dev/shm mounted${NC}"
+            continue
+        fi
+        
+        echo -e "${YELLOW}   ⚠️  $container does NOT have /dev/shm mounted${NC}"
+        echo -e "${GRAY}   Socket path: $SOCKET_PATH${NC}"
+        echo
+        
+        # Try to detect if it's our remnanode installation
+        local remnanode_path=$(detect_remnanode_installation)
+        
+        if [ -n "$remnanode_path" ] && [ -f "$remnanode_path/docker-compose.yml" ]; then
+            echo -e "${CYAN}   📦 Detected remnanode installation at: $remnanode_path${NC}"
+            
+            # Check current state in docker-compose.yml
+            local shm_state=$(check_shm_in_compose "$remnanode_path/docker-compose.yml")
+            
+            case "$shm_state" in
+                "active")
+                    echo -e "${GREEN}   ✅ /dev/shm is already configured in docker-compose.yml${NC}"
+                    echo -e "${YELLOW}   ⚠️  But container doesn't have it mounted. Needs restart.${NC}"
+                    echo
+                    echo -e "${CYAN}   Options:${NC}"
+                    echo -e "${WHITE}   1)${NC} ${GRAY}Restart container now${NC}"
+                    echo -e "${WHITE}   2)${NC} ${GRAY}Skip (restart later)${NC}"
+                    echo
+                    
+                    local choice
+                    read -p "$(echo -e "${CYAN}   Select option [1-2]: ${NC}")" choice
+                    
+                    if [ "$choice" = "1" ]; then
+                        echo
+                        log_info "Restarting $container..."
+                        cd "$remnanode_path"
+                        if docker compose down && docker compose up -d; then
+                            log_success "$container restarted"
+                            sleep 2
+                            if check_container_shm_volume "$container"; then
+                                echo -e "${GREEN}   ✅ Verified: /dev/shm is now accessible${NC}"
+                            fi
+                        else
+                            log_error "Failed to restart $container"
+                        fi
+                        cd - >/dev/null
+                    fi
+                    continue
+                    ;;
+                "commented")
+                    echo -e "${YELLOW}   ℹ️  /dev/shm volume is configured but commented out${NC}"
+                    echo
+                    echo -e "${CYAN}   Options:${NC}"
+                    echo -e "${WHITE}   1)${NC} ${GRAY}Uncomment and restart automatically${NC}"
+                    echo -e "${WHITE}   2)${NC} ${GRAY}Show manual instructions${NC}"
+                    echo -e "${WHITE}   3)${NC} ${GRAY}Skip (configure later)${NC}"
+                    ;;
+                "missing")
+                    echo
+                    echo -e "${WHITE}   The container '$container' needs access to the socket file.${NC}"
+                    echo -e "${WHITE}   To fix this, /dev/shm must be mounted in the container.${NC}"
+                    echo
+                    echo -e "${CYAN}   Options:${NC}"
+                    echo -e "${WHITE}   1)${NC} ${GRAY}Fix automatically (modify docker-compose.yml and restart)${NC}"
+                    echo -e "${WHITE}   2)${NC} ${GRAY}Show manual instructions${NC}"
+                    echo -e "${WHITE}   3)${NC} ${GRAY}Skip (configure later)${NC}"
+                    ;;
+            esac
+            echo
+            
+            local choice
+            read -p "$(echo -e "${CYAN}   Select option [1-3]: ${NC}")" choice
+            
+            case "$choice" in
+                1)
+                    echo
+                    log_info "Modifying $remnanode_path/docker-compose.yml..."
+                    
+                    if add_shm_volume_to_compose "$remnanode_path/docker-compose.yml"; then
+                        echo
+                        log_info "Restarting $container..."
+                        
+                        cd "$remnanode_path"
+                        if docker compose down && docker compose up -d; then
+                            log_success "$container restarted with /dev/shm mounted"
+                            
+                            # Verify the fix
+                            sleep 2
+                            if check_container_shm_volume "$container"; then
+                                echo -e "${GREEN}   ✅ Verified: /dev/shm is now accessible${NC}"
+                            fi
+                        else
+                            log_error "Failed to restart $container"
+                            echo -e "${YELLOW}   Please restart manually: cd $remnanode_path && docker compose up -d${NC}"
+                        fi
+                        cd - >/dev/null
+                    fi
+                    ;;
+                2)
+                    echo
+                    echo -e "${WHITE}   📋 Manual Instructions:${NC}"
+                    echo -e "${GRAY}   ─────────────────────────────────────${NC}"
+                    echo -e "${GRAY}   1. Edit docker-compose.yml:${NC}"
+                    echo -e "${CYAN}      nano $remnanode_path/docker-compose.yml${NC}"
+                    echo
+                    echo -e "${GRAY}   2. Add to the volumes section:${NC}"
+                    echo -e "${WHITE}      volumes:${NC}"
+                    echo -e "${CYAN}        - /dev/shm:/dev/shm${NC}"
+                    echo
+                    echo -e "${GRAY}   3. Restart the container:${NC}"
+                    echo -e "${CYAN}      cd $remnanode_path && docker compose down && docker compose up -d${NC}"
+                    echo -e "${GRAY}   ─────────────────────────────────────${NC}"
+                    ;;
+                3|*)
+                    echo -e "${GRAY}   Skipped. Remember to configure socket access later.${NC}"
+                    ;;
+            esac
+        else
+            # Unknown installation - show generic instructions
+            echo -e "${YELLOW}   ⚠️  Could not detect docker-compose.yml location${NC}"
+            echo
+            echo -e "${WHITE}   To enable socket access, add this volume to your Xray container:${NC}"
+            echo -e "${CYAN}      - /dev/shm:/dev/shm${NC}"
+            echo
+            echo -e "${WHITE}   Then restart the container.${NC}"
+        fi
+        
+        echo
+    done
+    
+    return 0
+}
+
+# Check if port is open in firewall
+check_firewall_port() {
+    local port="$1"
+    local firewall_issues=""
+    
+    # Check UFW
+    if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
+        if ! ufw status | grep -qE "^$port(/tcp)?\s+ALLOW"; then
+            firewall_issues="ufw"
+            log_warning "UFW is active and port $port may be blocked"
+            log_info "To open: ufw allow $port/tcp"
+        fi
+    fi
+    
+    # Check firewalld
+    if command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active firewalld >/dev/null 2>&1; then
+        if ! firewall-cmd --list-ports 2>/dev/null | grep -qE "$port/tcp"; then
+            [ -n "$firewall_issues" ] && firewall_issues="$firewall_issues, "
+            firewall_issues="${firewall_issues}firewalld"
+            log_warning "firewalld is active and port $port may be blocked"
+            log_info "To open: firewall-cmd --add-port=$port/tcp --permanent && firewall-cmd --reload"
+        fi
+    fi
+    
+    # Check iptables (basic check)
+    if command -v iptables >/dev/null 2>&1; then
+        if iptables -w 5 -L INPUT -n 2>/dev/null | grep -q "DROP\|REJECT"; then
+            if ! iptables -w 5 -L INPUT -n 2>/dev/null | grep -qE "dpt:$port\s+.*ACCEPT"; then
+                [ -n "$firewall_issues" ] && firewall_issues="$firewall_issues, "
+                firewall_issues="${firewall_issues}iptables"
+                log_warning "iptables may be blocking port $port"
+                log_info "To open: iptables -I INPUT -p tcp --dport $port -j ACCEPT"
+            fi
+        fi
+    fi
+    
+    if [ -n "$firewall_issues" ]; then
+        return 1
+    fi
+    return 0
+}
+
+# ===== TESTABLE-BLOCK: install-settings =====
+# Install settings are remembered in the install's .env as "# KEY=value" comment lines
+# (comments, so they never reach the container environment or `export $(grep -v '^#')`).
+read_install_setting() {   # $1 = env file, $2 = key
+    [ -f "$1" ] || return 1
+    local v
+    v=$(grep -m1 "^# $2=" "$1" 2>/dev/null | cut -d= -f2-) || true
+    [ -n "$v" ] || return 1
+    printf '%s\n' "$v"
+}
+
+append_install_settings_env() {   # $1 = env file
+    {
+        echo "# CONTENT_MODE=$CONTENT_MODE"
+        echo "# TROJAN_FALLBACK=$TROJAN_FALLBACK"
+        echo "# TROJAN_FALLBACK_PORT=$TROJAN_FALLBACK_PORT"
+        echo "# EXTERNAL_CERT=$EXTERNAL_CERT"
+        echo "# ACME_SERVER=$ACME_SERVER"
+        echo "# REMNANODE_CONTAINER=$REMNANODE_CONTAINER"
+    } >> "$1"
+}
+
+# Default the install settings to the values of the previous install (.env at $1)
+# unless a command-line flag set them. Remembers the old values in PREV_* so the
+# summary can show what is kept and what changes.
+PREV_CONTENT_MODE="" PREV_TROJAN_FALLBACK="" PREV_TROJAN_FALLBACK_PORT=""
+PREV_EXTERNAL_CERT="" PREV_ACME_SERVER="" PREV_REMNANODE_CONTAINER=""
+apply_previous_install_settings() {
+    local env="$1" v
+    PREV_CONTENT_MODE="" PREV_TROJAN_FALLBACK="" PREV_TROJAN_FALLBACK_PORT=""
+    PREV_EXTERNAL_CERT="" PREV_ACME_SERVER="" PREV_REMNANODE_CONTAINER=""
+    [ -f "$env" ] || return 0
+
+    if v=$(read_install_setting "$env" CONTENT_MODE) && { [ "$v" = template ] || [ "$v" = api-stub ]; }; then
+        PREV_CONTENT_MODE="$v"
+        [ "$CONTENT_MODE_EXPLICIT" = true ] || CONTENT_MODE="$v"
+    fi
+    if v=$(read_install_setting "$env" TROJAN_FALLBACK) && { [ "$v" = true ] || [ "$v" = false ]; }; then
+        PREV_TROJAN_FALLBACK="$v"
+        [ "$TROJAN_FALLBACK_EXPLICIT" = true ] || TROJAN_FALLBACK="$v"
+    fi
+    if v=$(read_install_setting "$env" TROJAN_FALLBACK_PORT) && [[ "$v" =~ ^[1-9][0-9]{0,4}$ ]] && [ "$v" -le 65535 ]; then
+        PREV_TROJAN_FALLBACK_PORT="$v"
+        [ "$TROJAN_FALLBACK_EXPLICIT" = true ] || TROJAN_FALLBACK_PORT="$v"
+    fi
+    if v=$(read_install_setting "$env" EXTERNAL_CERT) && { [ "$v" = true ] || [ "$v" = false ]; }; then
+        PREV_EXTERNAL_CERT="$v"
+        [ "$EXTERNAL_CERT_EXPLICIT" = true ] || EXTERNAL_CERT="$v"
+    fi
+    if v=$(read_install_setting "$env" ACME_SERVER) && [[ "$v" =~ ^[A-Za-z0-9][A-Za-z0-9_.:/-]*$ ]]; then
+        PREV_ACME_SERVER="$v"
+        if [ "$ACME_SERVER_EXPLICIT" != true ]; then
+            ACME_SERVER="$v"
+            # F7: a staging choice is never carried over silently; $2 = keep-ca is for
+            # commands that only read the settings (renew, forced renew)
+            if [ "$v" = "letsencrypt_test" ] && [ "${2:-}" != "keep-ca" ]; then
+                ACME_SERVER="letsencrypt"
+                log_warning "The previous install used Let's Encrypt STAGING; using production (pass --staging to keep staging)"
+            fi
+        fi
+    fi
+    if v=$(read_install_setting "$env" REMNANODE_CONTAINER) && [[ "$v" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]]; then
+        PREV_REMNANODE_CONTAINER="$v"
+        [ "$REMNANODE_CONTAINER_EXPLICIT" = true ] || REMNANODE_CONTAINER="$v"
+    fi
+    return 0
+}
+
+# One "label: old -> new" / "label: value (kept from previous install)" line per
+# remembered setting that exists; nothing when there was no previous install.
+describe_install_settings_changes() {
+    local label old new
+    while IFS='|' read -r label old new; do
+        [ -n "$old" ] || continue
+        if [ "$old" = "$new" ]; then
+            printf '%s: %s (kept from previous install)\n' "$label" "$new"
+        else
+            printf '%s: %s -> %s (changed)\n' "$label" "$old" "$new"
+        fi
+    done <<EOF
+Content Mode|$PREV_CONTENT_MODE|$CONTENT_MODE
+Trojan Fallback|$PREV_TROJAN_FALLBACK|$TROJAN_FALLBACK
+Trojan Fallback Port|$PREV_TROJAN_FALLBACK_PORT|$TROJAN_FALLBACK_PORT
+External Cert|$PREV_EXTERNAL_CERT|$EXTERNAL_CERT
+ACME CA|$PREV_ACME_SERVER|$ACME_SERVER
+Remnanode Container|$PREV_REMNANODE_CONTAINER|$REMNANODE_CONTAINER
+EOF
+}
+
+# F10: reconcile --ssl-cert/--ssl-key with the external-cert mode BEFORE anything of the
+# previous install is removed. Returns 1 (nothing touched yet) on a contradiction.
+resolve_ssl_option_conflicts() {
+    if [ -n "$MANUAL_SSL_CERT" ] && [ -z "$MANUAL_SSL_KEY" ]; then
+        log_error "--ssl-cert needs --ssl-key as well"
+        return 1
+    fi
+    if [ -z "$MANUAL_SSL_CERT" ] && [ -n "$MANUAL_SSL_KEY" ]; then
+        log_error "--ssl-key needs --ssl-cert as well"
+        return 1
+    fi
+    [ -n "$MANUAL_SSL_CERT" ] || return 0
+    if [ "$EXTERNAL_CERT" = true ]; then
+        if [ "$EXTERNAL_CERT_EXPLICIT" = true ]; then
+            log_error "--external-cert cannot be combined with --ssl-cert/--ssl-key (the certificate is either issued by acme.sh or supplied by you)"
+            return 1
+        fi
+        EXTERNAL_CERT=false
+        log_info "Manual certificate files given: the previous shared acme.sh certificate mode is switched off"
+    fi
+    return 0
+}
+# ===== END TESTABLE-BLOCK: install-settings =====
+
+# ===== TESTABLE-BLOCK: acme-webroot =====
+# acme.sh issues and renews with HTTP-01 through a webroot ($HTML_DIR) that Caddy/Nginx
+# serve on port 80 under /.well-known/acme-challenge/. The directory is created up front
+# (755) so acme.sh only ever has to create and delete challenge tokens.
+ensure_acme_webroot() {
+    local d="$HTML_DIR/.well-known/acme-challenge"
+    mkdir -p "$d" || return 1
+    chmod 755 "$HTML_DIR" "$HTML_DIR/.well-known" "$d" 2>/dev/null || true
+    return 0
+}
+
+# Directory URL of a CA given by its acme.sh short name (empty when unknown).
+acme_server_url() {
+    case "$1" in
+        letsencrypt) echo "https://acme-v02.api.letsencrypt.org/directory" ;;
+        letsencrypt_test) echo "https://acme-staging-v02.api.letsencrypt.org/directory" ;;
+        *) echo "" ;;
+    esac
+}
+
+# acme.sh keeps ECC certificates in <domain>_ecc/ and RSA ones in <domain>/. Prints the
+# domain .conf that belongs to us (or the ECC one / the only one that exists).
+acme_domain_conf() {
+    local d="$1"
+    local ecc="$ACME_HOME/${d}_ecc/$d.conf" rsa="$ACME_HOME/$d/$d.conf"
+    if [ -f "$ecc" ] && [ -f "$rsa" ]; then
+        if acme_conf_is_ours "$ecc" "$d"; then
+            echo "$ecc"
+        elif acme_conf_is_ours "$rsa" "$d"; then
+            echo "$rsa"
+        else
+            echo "$ecc"
+        fi
+        return 0
+    fi
+    if [ -f "$ecc" ]; then echo "$ecc"; return 0; fi
+    if [ -f "$rsa" ]; then echo "$rsa"; return 0; fi
+    return 1
+}
+
+# "--ecc" when the .conf lives in a *_ecc directory, nothing otherwise.
+acme_ecc_flag() {
+    case "$(dirname "$1")" in
+        *_ecc) echo "--ecc" ;;
+    esac
+    return 0
+}
+
+# Value of KEY in an acme.sh domain .conf (surrounding quotes removed).
+acme_conf_value() {
+    local conf="$1" key="$2" v
+    v=$(grep -m1 "^$key=" "$conf" 2>/dev/null | cut -d= -f2-) || true
+    v="${v#\'}"; v="${v%\'}"; v="${v#\"}"; v="${v%\"}"
+    printf '%s\n' "$v"
+}
+
+# True when the .conf is a single-name certificate of THIS tool: same domain, no extra
+# names, and installed to one of our certificate paths. Foreign acme.sh certificates are
+# never rewritten.
+acme_conf_is_ours() {
+    local conf="$1" domain="$2" v
+    [ -f "$conf" ] || return 1
+    [ "$(acme_conf_value "$conf" Le_Domain)" = "$domain" ] || return 1
+    v=$(acme_conf_value "$conf" Le_Alt)
+    case "$v" in ""|no) ;; *) return 1 ;; esac
+    v=$(acme_conf_value "$conf" Le_RealFullChainPath)
+    case "$v" in
+        /opt/caddy/ssl/fullchain.crt|/opt/nginx-selfsteal/ssl/fullchain.crt) return 0 ;;
+        "$APP_DIR/ssl/fullchain.crt") return 0 ;;
+        "$SHARED_SSL_BASE/$domain/fullchain.crt") return 0 ;;
+    esac
+    return 1
+}
+
+# Point an acme.sh domain .conf at the webroot and drop the old standalone/ALPN settings.
+# Every other line stays byte-identical.
+acme_conf_set_webroot() {
+    local conf="$1" webroot="$2" tmp
+    [[ "$webroot" =~ ^/[A-Za-z0-9._/-]+$ ]] || return 1
+    [ -f "$conf" ] || return 1
+    tmp=$(mktemp "$(dirname "$conf")/.selfsteal-conf.XXXXXX") || return 1
+    awk -v w="$webroot" '
+        /^Le_TLSPort=/ { next }
+        /^Le_HTTPPort=/ { next }
+        /^Le_Webroot=/ { if (!done) { print "Le_Webroot=\047" w "\047"; done = 1 } next }
+        { print }
+        END { if (!done) print "Le_Webroot=\047" w "\047" }
+    ' "$conf" > "$tmp" || { rm -f "${tmp:?}"; return 1; }
+    chmod 600 "$tmp" 2>/dev/null || true
+    mv -f "$tmp" "$conf" || { rm -f "${tmp:?}"; return 1; }
+    return 0
+}
+
+# True when the certificate is the temporary self-signed one made by write_bootstrap_cert.
+is_bootstrap_cert() {
+    [ -f "$1" ] || return 1
+    openssl x509 -in "$1" -noout -subject 2>/dev/null | grep -qE "O ?= ?$ACME_BOOTSTRAP_ORG"
+}
+
+# Make sure <dir> has a certificate the web server can start with. A temporary self-signed
+# one is written only when there is no still-valid certificate for the domain; a real
+# certificate is never replaced.
+write_bootstrap_cert() {
+    local dir="$1" domain="$2"
+    local cert="$dir/fullchain.crt" key="$dir/private.key"
+    mkdir -p "$dir" || return 1
+    if [ -s "$cert" ] && [ -s "$key" ] \
+        && openssl x509 -in "$cert" -noout -checkend 86400 >/dev/null 2>&1 \
+        && openssl x509 -in "$cert" -noout -checkhost "$domain" 2>/dev/null | grep -q "does match"; then
+        return 0
+    fi
+    if ! openssl req -x509 -nodes -days 365 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+        -keyout "$key" -out "$cert" -subj "/O=$ACME_BOOTSTRAP_ORG/CN=$domain" \
+        -addext "subjectAltName=DNS:$domain" >/dev/null 2>&1; then
+        # Older OpenSSL without -addext
+        openssl req -x509 -nodes -days 365 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+            -keyout "$key" -out "$cert" -subj "/O=$ACME_BOOTSTRAP_ORG/CN=$domain" >/dev/null 2>&1 || return 1
+    fi
+    chmod 600 "$key" 2>/dev/null || true
+    chmod 644 "$cert" 2>/dev/null || true
+    return 0
+}
+
+# True when acme.sh's own renewal job is installed for $ACME_HOME.
+acme_native_cron_present() {
+    crontab -l 2>/dev/null | grep -qF -- "--cron --home \"$ACME_HOME\""
+}
+
+# ===== END TESTABLE-BLOCK: acme-webroot =====
+
+# ===== TESTABLE-BLOCK: acme-issue =====
+# Prove that the running web server serves the webroot on port 80: write a random probe
+# token and fetch it through 127.0.0.1:80 with the domain as Host header (what the CA
+# sends). The probe is removed on every path.
+acme_http01_preflight() {
+    local domain="$1"
+    local dir="$HTML_DIR/.well-known/acme-challenge" name body got="" i
+    ensure_acme_webroot || return 1
+    name="selfsteal-probe-$$-$RANDOM"
+    body="probe-$RANDOM-$RANDOM-$(date +%s)"
+    printf '%s' "$body" > "$dir/$name" || return 1
+    chmod 644 "$dir/$name" 2>/dev/null || true
+    for ((i = 1; i <= ACME_PREFLIGHT_TRIES; i++)); do
+        got=$(curl -fsS --max-time 3 -H "Host: $domain" "http://127.0.0.1/.well-known/acme-challenge/$name" 2>/dev/null) || got=""
+        if [ "$got" = "$body" ]; then
+            rm -f "${dir:?}/${name:?}"
+            return 0
+        fi
+        [ "$i" -lt "$ACME_PREFLIGHT_TRIES" ] && sleep "$ACME_PREFLIGHT_DELAY"
+    done
+    rm -f "${dir:?}/${name:?}"
+    log_error "Port 80 does not serve the ACME webroot for $domain"
+    echo -e "${GRAY}   Let's Encrypt validates the domain over HTTP on port 80 (HTTP-01).${NC}"
+    if command -v ss >/dev/null 2>&1; then
+        echo -e "${GRAY}   Listeners on port 80:${NC}"
+        ss -tlnp 2>/dev/null | grep ':80 ' | sed 's/^/   /' || true
+    fi
+    if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
+        if ! ufw status 2>/dev/null | grep -qE '^80(/tcp)?[[:space:]]+ALLOW'; then
+            echo -e "${YELLOW}   UFW is active and port 80 is not allowed: ufw allow 80/tcp${NC}"
+        fi
+    fi
+    check_firewall_port 80 || true
+    echo -e "${GRAY}   Port 80 must also be reachable from the internet (check the provider firewall).${NC}"
+    return 1
+}
+
+# Issue (or confirm) the certificate for $1 with acme.sh over HTTP-01 and install it to
+# directory $2, running reload command $3 after every install/renewal. $4 = "force" to
+# force a new issuance. The web server must be up and serve the webroot on port 80.
+issue_ssl_certificate() {
+    local rc=0 had_e=0 had_pf=0
+    case $- in *e*) had_e=1 ;; esac
+    [[ -o pipefail ]] && had_pf=1
+    set +e
+    set +o pipefail 2>/dev/null || true
+    _issue_ssl_certificate "$@"
+    rc=$?
+    [ "$had_e" = 1 ] && set -e
+    [ "$had_pf" = 1 ] && set -o pipefail
+    return "$rc"
+}
+
+_issue_ssl_certificate() {
+    local domain="$1" cert_dir="$2" reload_cmd="${3:-}" force_arg="${4:-}"
+    local conf="" url api use_force="" out rc ecc_flag
+
+    log_info "Requesting SSL certificate for $domain (HTTP-01 via the web server on port 80)..."
+    ACME_FATAL_ERROR=""
+
+    if ! check_acme_installed; then
+        install_acme "$domain" || return 1
+    fi
+
+    # A contact the CA refuses fails every attempt identically; fix it before challenging
+    ensure_valid_acme_account "$domain" || return 1
+
+    create_dir_safe "$cert_dir" || return 1
+    ensure_acme_webroot || return 1
+    # The web server must already be up and serve the webroot: acme.sh no longer binds
+    # any port itself
+    acme_http01_preflight "$domain" || return 1
+
+    conf=$(acme_domain_conf "$domain" 2>/dev/null) || conf=""
+    if [ -n "$conf" ]; then
+        if acme_conf_is_ours "$conf" "$domain"; then
+            acme_conf_set_webroot "$conf" "$HTML_DIR" || log_warning "Could not update $conf"
+        else
+            log_warning "acme.sh already manages $domain for another location ($(acme_conf_value "$conf" Le_RealFullChainPath)); continuing takes it over"
+            if [ "$FORCE_MODE" != true ]; then
+                local take_over=""
+                if stdin_is_terminal; then
+                    read -p "Continue and take over this certificate? [y/N]: " -r take_over
+                fi
+                if [[ ! "$take_over" =~ ^[Yy]$ ]]; then
+                    log_error "Aborted: re-run with --force to take over the existing acme.sh certificate"
+                    return 1
+                fi
+            fi
+        fi
+        # A certificate from another CA (e.g. staging -> production) must be re-issued
+        url=$(acme_server_url "$ACME_SERVER")
+        api=$(acme_conf_value "$conf" Le_API)
+        if [ -z "$url" ] || [ "$api" != "$url" ]; then
+            use_force=1
+        fi
+    fi
+    [ "$force_arg" = "force" ] && use_force=1
+
+    local issue_args=(--issue --webroot "$HTML_DIR" -d "$domain" --server "$ACME_SERVER")
+    [ -n "$use_force" ] && issue_args+=(--force)
+
+    log_info "Issuing certificate via acme.sh (webroot $HTML_DIR, CA: $ACME_SERVER)..."
+    echo -e "${GRAY}This may take a minute...${NC}"
+    rc=0
+    out=$("$ACME_HOME/acme.sh" "${issue_args[@]}" 2>&1) || rc=$?
+    if [ "$rc" -eq 2 ]; then
+        log_info "Certificate for $domain is still valid; (re)installing it"
+    elif [ "$rc" -ne 0 ]; then
+        log_error "Failed to issue the certificate (acme.sh exit code: $rc)"
+        echo -e "${YELLOW}ACME output (last 30 lines):${NC}"
+        echo "$out" | tail -30
+        if echo "$out" | grep -qiE "invalidContact|invalidEmail|contact email has invalid domain|valid public suffix|Register account Error"; then
+            ACME_FATAL_ERROR="account"
+        fi
+        return 1
+    fi
+
+    conf=$(acme_domain_conf "$domain" 2>/dev/null) || conf=""
+    if [ -z "$conf" ]; then
+        log_error "acme.sh did not create a configuration for $domain"
+        return 1
+    fi
+    ecc_flag=$(acme_ecc_flag "$conf")
+
+    local install_args=(--install-cert -d "$domain")
+    [ -n "$ecc_flag" ] && install_args+=("$ecc_flag")
+    install_args+=(--key-file "$cert_dir/private.key" --fullchain-file "$cert_dir/fullchain.crt")
+    [ -n "$reload_cmd" ] && install_args+=(--reloadcmd "$reload_cmd")
+
+    rc=0
+    out=$("$ACME_HOME/acme.sh" "${install_args[@]}" 2>&1) || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        if [ -s "$cert_dir/fullchain.crt" ] && ! is_bootstrap_cert "$cert_dir/fullchain.crt"; then
+            # The files were installed, the reload command failed
+            log_warning "Certificate installed, but the reload command failed; restarting $CONTAINER_NAME"
+            echo "$out" | tail -10
+            docker restart "$CONTAINER_NAME" >/dev/null 2>&1 || true
+        else
+            log_error "Failed to install the certificate (acme.sh exit code: $rc)"
+            echo "$out" | tail -30
+            return 1
+        fi
+    fi
+
+    if [ ! -s "$cert_dir/fullchain.crt" ] || [ ! -s "$cert_dir/private.key" ]; then
+        log_error "acme.sh reported success but the certificate files were not created in $cert_dir"
+        return 1
+    fi
+    chmod 600 "$cert_dir/private.key" 2>/dev/null || true
+    chmod 644 "$cert_dir/fullchain.crt" 2>/dev/null || true
+    if is_bootstrap_cert "$cert_dir/fullchain.crt"; then
+        log_error "The installed certificate is still the temporary self-signed one"
+        return 1
+    fi
+    log_success "Certificate issued and installed in $cert_dir"
+    return 0
+}
+# ===== END TESTABLE-BLOCK: acme-issue =====
+
+# ===== TESTABLE-BLOCK: acme-renew =====
+# Domain names end up in file paths (acme.sh dirs, certificate dirs) and shell commands,
+# so only plain lowercase host names are accepted.
+is_valid_domain() {
+    local d="$1"
+    [ -n "$d" ] && [ "${#d}" -le 253 ] || return 1
+    [[ "$d" =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$ ]]
+}
+
+# The installed domain (from $APP_DIR/.env), validated. Prints it; fails with an error
+# when it is missing or not a valid host name.
+read_install_domain() {
+    local d=""
+    d=$(grep -m1 '^SELF_STEAL_DOMAIN=' "$APP_DIR/.env" 2>/dev/null | cut -d= -f2-) || true
+    d="${d%$'\r'}"
+    if ! is_valid_domain "$d"; then
+        log_error "SELF_STEAL_DOMAIN in $APP_DIR/.env is missing or not a valid domain name${d:+: $d}"
+        return 1
+    fi
+    printf '%s\n' "$d"
+}
+
+# True when the INSTALLED setup (not the command-line flags) lets acme.sh own the
+# certificate: Nginx unless the install used manual certificate files, Caddy only with the
+# shared (external-cert) directory.
+installed_acme_managed() {
+    [ -f "$APP_DIR/.env" ] || return 1
+    if [ "$WEB_SERVER" = "nginx" ]; then
+        local ssl=""
+        ssl=$(grep -m1 '^# SSL:' "$APP_DIR/.env" 2>/dev/null) || true
+        case "$ssl" in *[Mm]anual*) return 1 ;; esac
+        return 0
+    fi
+    external_cert_installed
+}
+
+# Reload command that matches the install type (see external_cert_reload_cmd).
+acme_install_reload_cmd() {
+    if external_cert_installed; then
+        external_cert_reload_cmd
+    else
+        acme_reload_cmd
+    fi
+}
+
+# Force a new certificate for $1 now. With persisted acme.sh settings of this install:
+# `acme.sh --renew --force` (webroot, paths and reload command are all saved, so a custom
+# remnanode container name stays; nothing is stopped). Without them (or with only the
+# temporary certificate) a full issuance runs.
+acme_force_renew() {
+    local domain="$1" conf="" cert_dir out rc=0 ecc
+    if ! is_valid_domain "$domain"; then
+        log_error "Invalid domain name: $domain"
+        return 1
+    fi
+    apply_previous_install_settings "$APP_DIR/.env" keep-ca
+    cert_dir=$(web_ssl_host_dir)
+    conf=$(acme_domain_conf "$domain" 2>/dev/null) || conf=""
+
+    if [ -n "$conf" ] && acme_conf_is_ours "$conf" "$domain" && check_acme_installed \
+        && ! is_bootstrap_cert "$cert_dir/fullchain.crt"; then
+        ensure_acme_webroot || return 1
+        acme_http01_preflight "$domain" || return 1
+        if [ "$(acme_conf_value "$conf" Le_Webroot)" != "$HTML_DIR" ]; then
+            acme_conf_set_webroot "$conf" "$HTML_DIR" || { log_error "Could not update $conf"; return 1; }
+        fi
+        ecc=$(acme_ecc_flag "$conf")
+        log_info "Forcing renewal through acme.sh (saved settings)..."
+        # shellcheck disable=SC2086
+        out=$("$ACME_HOME/acme.sh" --renew -d "$domain" $ecc --force 2>&1) || rc=$?
+        if [ "$rc" -ne 0 ]; then
+            log_error "Renewal failed (acme.sh exit code: $rc)"
+            echo "$out" | tail -30
+            return 1
+        fi
+        echo "$out" | tail -5
+        log_success "Certificate renewed"
+        return 0
+    fi
+
+    log_info "No usable acme.sh settings for $domain; issuing a new certificate"
+    issue_ssl_certificate "$domain" "$cert_dir" "$(acme_install_reload_cmd)" force || return 1
+    setup_ssl_auto_renewal || log_warning "Automatic renewal is NOT configured; renew by hand with: $APP_NAME renew-ssl"
+    return 0
+}
+
+# Warnings shown before an uninstall (F5 and the shared-certificate note).
+uninstall_cert_warnings() {
+    if external_cert_installed; then
+        echo
+        log_warning "This installation shares its acme.sh certificate with remnanode (trojan)."
+        echo -e "${GRAY}   The certificate is removed from acme.sh's renewal list, so it stops renewing${NC}"
+        echo -e "${GRAY}   and expires in at most 90 days. Certificate files under $SHARED_SSL_BASE are kept.${NC}"
+        if [ "$WEB_SERVER" = "nginx" ]; then
+            echo -e "${YELLOW}   $APP_DIR/ssl is mounted into $REMNANODE_CONTAINER at $REMNANODE_CERT_MOUNT_TARGET${NC}"
+            echo -e "${YELLOW}   and will be DELETED: trojan/TLS inbounds fail on the next $REMNANODE_CONTAINER restart.${NC}"
+            echo -e "${GRAY}   Remove the volume mount from the remnanode compose file first, or reinstall.${NC}"
+        else
+            echo -e "${GRAY}   Remove the volume mount from the remnanode compose file if trojan no longer needs it.${NC}"
+        fi
+    fi
+}
+# ===== END TESTABLE-BLOCK: acme-renew =====
+
+# Renew SSL certificates: acme.sh --cron renews what is due. Challenges go through the
+# webroot served by the web server; nothing is stopped and no port is redirected.
+# Before renewing, the webroot and acme.sh's own cron job are ensured (best effort).
+renew_ssl_certificates() {
+    log_info "Checking for certificate renewal..."
+
+    if ! check_acme_installed; then
+        log_warning "acme.sh not installed, skipping renewal"
+        return 1
+    fi
+
+    ensure_acme_webroot || log_warning "Could not prepare the ACME webroot $HTML_DIR; renewal may fail"
+    setup_ssl_auto_renewal || log_warning "Automatic renewal is NOT configured (see above)"
+
+    local renew_result=0
+    if "$ACME_HOME/acme.sh" --cron --home "$ACME_HOME" 2>&1; then
+        log_success "Certificate renewal check completed"
+    else
+        log_warning "Certificate renewal encountered issues"
+        renew_result=1
+    fi
+
+    return $renew_result
+}
+
+# Setup auto-renewal: acme.sh's own cron job (`acme.sh --cron --home ...`) renews every
+# certificate through its saved webroot. Other cron jobs are left alone.
+setup_ssl_auto_renewal() {
+    log_info "Setting up auto-renewal for SSL certificates..."
+
+    if ! check_acme_installed; then
+        log_warning "acme.sh not installed, skipping auto-renewal setup"
+        return 1
+    fi
+
+    if ! acme_native_cron_present; then
+        log_info "Installing acme.sh's renewal cron job..."
+        "$ACME_HOME/acme.sh" --install-cronjob --home "$ACME_HOME" >/dev/null 2>&1 || true
+        if ! acme_native_cron_present; then
+            log_error "acme.sh's renewal cron job is not installed (is cron available?)"
+            return 1
+        fi
+    fi
+    log_success "Auto-renewal configured (acme.sh cron job)"
+    return 0
+}
+
+# ============================================
+# Certificate inspection (menu / status)
+# ============================================
+# Where the certificate came from, set by load_domain_certificate() for display.
+DOMAIN_CERT_SOURCE=""
+
+# Days until the certificate expires (negative = already expired, floor
+# division so "expired 2 hours ago" is -1, not 0). Prints nothing (rc 1)
+# when the expiry date cannot be read.
+cert_days_left() {
+    local cert_file="$1"
+    local expiry_date expiry_epoch now_epoch secs_left
+    expiry_date=$(openssl x509 -enddate -noout -in "$cert_file" 2>/dev/null | cut -d= -f2)
+    [ -n "$expiry_date" ] || return 1
+    expiry_epoch=$(date -d "$expiry_date" +%s 2>/dev/null \
+        || date -j -f "%b %d %H:%M:%S %Y %Z" "$expiry_date" +%s 2>/dev/null) || return 1
+    [ -n "$expiry_epoch" ] || return 1
+    now_epoch=$(date +%s)
+    secs_left=$((expiry_epoch - now_epoch))
+    if [ "$secs_left" -lt 0 ]; then
+        echo $(( (secs_left - 86399) / 86400 ))
+    else
+        echo $(( secs_left / 86400 ))
+    fi
+}
+
+# Issuer label for humans: the organisation ("Let's Encrypt", "ZeroSSL"),
+# falling back to the common name when the issuer has no O.
+cert_issuer_label() {
+    local cert_file="$1"
+    local names label
+    names=$(openssl x509 -issuer -noout -nameopt sep_multiline,utf8 -in "$cert_file" 2>/dev/null) || return 1
+    label=$(echo "$names" | sed -n 's/^ *O=//p' | head -1)
+    [ -n "$label" ] || label=$(echo "$names" | sed -n 's/^ *CN=//p' | head -1)
+    [ -n "$label" ] || return 1
+    echo "$label"
+}
+
+# Subject common name, or the first DNS SAN when the certificate has no CN
+# (Let's Encrypt is phasing the CN out).
+cert_subject_cn() {
+    local cert_file="$1"
+    local cn
+    cn=$(openssl x509 -subject -noout -nameopt sep_multiline,utf8 -in "$cert_file" 2>/dev/null | sed -n 's/^ *CN=//p' | head -1)
+    if [ -z "$cn" ]; then
+        cn=$(openssl x509 -ext subjectAltName -noout -in "$cert_file" 2>/dev/null \
+            | grep -o 'DNS:[^,[:space:]]*' | head -1 | sed 's/^DNS://')
+    fi
+    [ -n "$cn" ] || return 1
+    echo "$cn"
+}
+
+# Classify a certificate file against the domain it must cover. Prints:
+#   none | invalid | mismatch | selfsigned | expired |
+#   expiring_soon:<days> | warning:<days> | valid:<days>
+# "mismatch" = not issued for $domain (SAN/wildcard aware); "selfsigned" =
+# issuer equals subject or Caddy's local CA, i.e. not publicly trusted.
+# An empty domain skips the hostname check.
+classify_domain_certificate() {
+    local cert_file="$1" domain="${2:-}"
+    local subject issuer days
+    if [ ! -s "$cert_file" ]; then
+        echo "none"
+        return 0
+    fi
+    subject=$(openssl x509 -subject -noout -in "$cert_file" 2>/dev/null) || subject=""
+    if [ -z "$subject" ]; then
+        echo "invalid"
+        return 0
+    fi
+    issuer=$(openssl x509 -issuer -noout -in "$cert_file" 2>/dev/null || true)
+    if [ -n "$domain" ]; then
+        # -checkhost understands SAN and wildcards. Its exit code differs
+        # between OpenSSL versions, so go by the printed verdict.
+        if ! openssl x509 -noout -checkhost "$domain" -in "$cert_file" 2>/dev/null | grep -q "does match"; then
+            echo "mismatch"
+            return 0
+        fi
+    fi
+    if [ "${subject#subject=}" = "${issuer#issuer=}" ] || echo "$issuer" | grep -qi "Caddy Local Authority"; then
+        echo "selfsigned"
+        return 0
+    fi
+    if ! days=$(cert_days_left "$cert_file"); then
+        echo "invalid"
+        return 0
+    fi
+    if [ "$days" -lt 0 ]; then
+        echo "expired"
+    elif [ "$days" -lt 7 ]; then
+        echo "expiring_soon:$days"
+    elif [ "$days" -lt 30 ]; then
+        echo "warning:$days"
+    else
+        echo "valid:$days"
+    fi
+    return 0
+}
+
+# ===== TESTABLE-BLOCK: ssl-dir =====
+# Host directory mounted at /etc/caddy/ssl in the Caddy compose file. "./ssl" (the
+# default and the manual-SSL layout) resolves to $APP_DIR/ssl; an external-cert install
+# mounts the shared dir ($SHARED_SSL_BASE/<domain>) instead.
+caddy_ssl_host_dir() {
+    local compose="$APP_DIR/docker-compose.yml" line src=""
+    if [ -f "$compose" ]; then
+        while IFS= read -r line; do
+            if [[ "$line" =~ ^[[:space:]]*-[[:space:]]+\"?([^\"[:space:]]+):/etc/caddy/ssl(:ro)?\"?[[:space:]]*$ ]]; then
+                src="${BASH_REMATCH[1]}"
+                break
+            fi
+        done < "$compose"
+    fi
+    case "$src" in
+        "") echo "$APP_DIR/ssl" ;;
+        ./*) echo "$APP_DIR/${src#./}" ;;
+        *) echo "$src" ;;
+    esac
+}
+
+# Host directory that holds the certificate the web server loads for manual/external SSL.
+web_ssl_host_dir() {
+    if [ "$WEB_SERVER" = "nginx" ]; then
+        echo "$APP_DIR/ssl"
+    else
+        caddy_ssl_host_dir
+    fi
+}
+
+# True when this install shares its acme.sh certificate with remnanode: Caddy mounts a
+# dir under $SHARED_SSL_BASE; Nginx keeps the cert in $APP_DIR/ssl and remembers the
+# mode in .env.
+external_cert_installed() {
+    if [ "$WEB_SERVER" = "nginx" ]; then
+        [ "$(read_install_setting "$APP_DIR/.env" EXTERNAL_CERT 2>/dev/null)" = true ]
+        return
+    fi
+    case "$(caddy_ssl_host_dir)" in
+        "$SHARED_SSL_BASE"/*) return 0 ;;
+    esac
+    return 1
+}
+
+# Reload command acme.sh persists for renewals of an external cert. It must refresh BOTH
+# consumers of the single certificate. Caddy runs with `admin off`, so `caddy reload`
+# cannot work: restart the containers instead. A remnanode container that does not exist
+# (yet) is fine, but a failed restart of an existing container is an error, so acme.sh
+# reports the failed reload.
+external_cert_reload_cmd() {
+    local node_restart="{ ! docker inspect $REMNANODE_CONTAINER >/dev/null 2>&1 || docker restart $REMNANODE_CONTAINER >/dev/null; }"
+    if [ "$WEB_SERVER" = "nginx" ]; then
+        printf '%s' "{ docker exec $CONTAINER_NAME nginx -s reload >/dev/null 2>&1 || docker restart $CONTAINER_NAME >/dev/null; } && $node_restart"
+    else
+        printf '%s' "docker restart $CONTAINER_NAME >/dev/null && $node_restart"
+    fi
+}
+
+# Reload command acme.sh runs after every renewal of a standard (non-external) Nginx
+# certificate. A reload that fails falls back to a restart; a failed restart is an error.
+acme_reload_cmd() {
+    printf '%s' "docker exec $CONTAINER_NAME nginx -s reload >/dev/null 2>&1 || docker restart $CONTAINER_NAME >/dev/null"
+}
+# ===== END TESTABLE-BLOCK: ssl-dir =====
+
+# True when the Caddy install was made with --ssl-cert/--ssl-key (the
+# Caddyfile points at /etc/caddy/ssl instead of letting Caddy run ACME).
+caddy_uses_manual_ssl() {
+    [ -f "$APP_DIR/Caddyfile" ] && grep -q "tls /etc/caddy/ssl/" "$APP_DIR/Caddyfile" 2>/dev/null
+}
+
+# Host path of the certificate the web server actually loads for $domain.
+# Nginx: $APP_DIR/ssl/fullchain.crt; manual/external-SSL Caddy: the dir mounted at
+# /etc/caddy/ssl (see caddy_ssl_host_dir). ACME Caddy: the
+# newest <domain>.crt in the data volume, read via the volume's host
+# mountpoint (no container needed). Prints nothing (rc 1) when absent.
+find_domain_certificate_file() {
+    local domain="$1"
+    local ssl_file
+    ssl_file="$(web_ssl_host_dir)/fullchain.crt"
+    if [ "$WEB_SERVER" = "nginx" ] || caddy_uses_manual_ssl; then
+        [ -f "$ssl_file" ] || return 1
+        echo "$ssl_file"
+        return 0
+    fi
+    [ -n "$domain" ] || return 1
+    local vol mountpoint newest=""
+    vol=$(get_caddy_data_volume 2>/dev/null) || return 1
+    mountpoint=$(docker volume inspect -f '{{ .Mountpoint }}' "$vol" 2>/dev/null) || return 1
+    [ -n "$mountpoint" ] && [ -d "$mountpoint" ] || return 1
+    newest=$(ls -t "$mountpoint"/caddy/certificates/*/"$domain"/"$domain".crt 2>/dev/null | head -1) || true
+    [ -n "$newest" ] && [ -r "$newest" ] || return 1
+    echo "$newest"
+}
+
+# PEM of the certificate the web server uses for $domain, to stdout (empty
+# when none). When Caddy's volume mountpoint is not readable from the host
+# (rootless / snap Docker) fall back to reading through the running
+# container, then through a throwaway one (only if the image is local, so
+# the menu never blocks on a pull). Sets DOMAIN_CERT_SOURCE for display.
+load_domain_certificate() {
+    local domain="$1"
+    local file vol pem=""
+    DOMAIN_CERT_SOURCE=""
+    if file=$(find_domain_certificate_file "$domain"); then
+        DOMAIN_CERT_SOURCE="$file"
+        cat "$file" 2>/dev/null || true
+        return 0
+    fi
+    if [ "$WEB_SERVER" = "nginx" ] || caddy_uses_manual_ssl || [ -z "$domain" ]; then
+        return 0
+    fi
+    vol=$(get_caddy_data_volume 2>/dev/null) || return 0
+    pem=$(docker exec "$CONTAINER_NAME" sh -c \
+        "f=\$(ls -t /data/caddy/certificates/*/${domain}/${domain}.crt 2>/dev/null | head -1); [ -n \"\$f\" ] && cat \"\$f\"" 2>/dev/null || true)
+    if [ -z "$pem" ] && docker image inspect "caddy:${CADDY_VERSION}" >/dev/null 2>&1; then
+        pem=$(read_caddy_stored_cert "$vol" "$domain")
+    fi
+    if [ -n "$pem" ]; then
+        DOMAIN_CERT_SOURCE="docker volume $vol"
+        printf '%s\n' "$pem"
+    fi
+    return 0
+}
+
+# One-line summary for the menu: "<status>|<issuer>|<cert name>|<source>"
+describe_domain_certificate() {
+    local domain="$1"
+    local tmp status="none" issuer="" cn=""
+    tmp=$(mktemp 2>/dev/null) || { echo "none|||"; return 0; }
+    load_domain_certificate "$domain" > "$tmp"
+    if [ -s "$tmp" ]; then
+        status=$(classify_domain_certificate "$tmp" "$domain")
+        issuer=$(cert_issuer_label "$tmp" 2>/dev/null || true)
+        cn=$(cert_subject_cn "$tmp" 2>/dev/null || true)
+    fi
+    rm -f "$tmp"
+    echo "${status}|${issuer}|${cn}|${DOMAIN_CERT_SOURCE:-}"
+}
+
+# Render the "SSL:" line of the main menu. Returns 0 when the certificate
+# is fine, 1 when the operator should act (the caller shows a tip).
+print_menu_ssl_line() {
+    local domain="$1"
+    local summary status rest issuer cn suffix="" days
+    summary=$(describe_domain_certificate "$domain")
+    status=${summary%%|*}
+    rest=${summary#*|}; issuer=${rest%%|*}
+    rest=${rest#*|};    cn=${rest%%|*}
+    [ -n "$issuer" ] && suffix=" ($issuer)"
+    case "$status" in
+        valid:*)
+            printf "   ${WHITE}%-10s${NC} ${GREEN}✅ Valid, %s days left%s${NC}\n" "SSL:" "${status#valid:}" "$suffix"
+            return 0
+            ;;
+        warning:*)
+            printf "   ${WHITE}%-10s${NC} ${YELLOW}⚠️  Valid, renew soon: %s days left%s${NC}\n" "SSL:" "${status#warning:}" "$suffix"
+            return 0
+            ;;
+        expiring_soon:*)
+            days=${status#expiring_soon:}
+            if [ "$days" -eq 0 ]; then
+                printf "   ${WHITE}%-10s${NC} ${RED}🔴 Expires today%s${NC}\n" "SSL:" "$suffix"
+            else
+                printf "   ${WHITE}%-10s${NC} ${RED}🔴 Expires in %s days%s${NC}\n" "SSL:" "$days" "$suffix"
+            fi
+            ;;
+        expired)
+            printf "   ${WHITE}%-10s${NC} ${RED}❌ Expired%s${NC}\n" "SSL:" "$suffix"
+            ;;
+        selfsigned)
+            printf "   ${WHITE}%-10s${NC} ${YELLOW}⚠️  Self-signed, not trusted%s${NC}\n" "SSL:" "$suffix"
+            ;;
+        mismatch)
+            printf "   ${WHITE}%-10s${NC} ${YELLOW}⚠️  Issued for %s, not %s${NC}\n" "SSL:" "${cn:-another domain}" "$domain"
+            ;;
+        invalid)
+            printf "   ${WHITE}%-10s${NC} ${RED}❌ Unreadable certificate${NC}\n" "SSL:"
+            ;;
+        *)
+            printf "   ${WHITE}%-10s${NC} ${RED}❌ No certificate issued for %s yet${NC}\n" "SSL:" "$domain"
+            ;;
+    esac
+    return 1
+}
+
+# Display certificate details for a PEM file. $domain (optional) enables the
+# hostname check; $source (optional) is shown as "Storage:".
+show_ssl_certificate_info() {
+    local cert_file="$1" domain="${2:-}" source="${3:-}"
+
+    if [ ! -s "$cert_file" ]; then
+        log_warning "Certificate file not found: $cert_file"
+        return 1
+    fi
+
+    echo -e "${WHITE}🔐 SSL Certificate Information${NC}"
+    echo -e "${GRAY}$(printf '─%.0s' $(seq 1 40))${NC}"
+
+    local subject issuer expiry start
+    subject=$(openssl x509 -subject -noout -in "$cert_file" 2>/dev/null | sed 's/subject=//')
+    issuer=$(openssl x509 -issuer -noout -in "$cert_file" 2>/dev/null | sed 's/issuer=//')
+    expiry=$(openssl x509 -enddate -noout -in "$cert_file" 2>/dev/null | sed 's/notAfter=//')
+    start=$(openssl x509 -startdate -noout -in "$cert_file" 2>/dev/null | sed 's/notBefore=//')
+
+    printf "   ${WHITE}%-15s${NC} ${GRAY}%s${NC}\n" "Subject:" "$subject"
+    printf "   ${WHITE}%-15s${NC} ${GRAY}%s${NC}\n" "Issuer:" "$issuer"
+    printf "   ${WHITE}%-15s${NC} ${GRAY}%s${NC}\n" "Valid From:" "$start"
+    printf "   ${WHITE}%-15s${NC} ${GRAY}%s${NC}\n" "Valid Until:" "$expiry"
+    if [ -n "$source" ]; then
+        printf "   ${WHITE}%-15s${NC} ${GRAY}%s${NC}\n" "Storage:" "$source"
+    fi
+
+    local status days
+    status=$(classify_domain_certificate "$cert_file" "$domain")
+
+    if [ -n "$domain" ]; then
+        if [ "$status" = "mismatch" ]; then
+            echo -e "   ${WHITE}Domain:${NC}         ${RED}❌ does not cover $domain${NC}"
+        elif [ "$status" != "invalid" ]; then
+            echo -e "   ${WHITE}Domain:${NC}         ${GREEN}✅ covers $domain${NC}"
+        fi
+    fi
+
+    case "$status" in
+        valid:*)
+            days="${status#valid:}"
+            echo -e "   ${WHITE}Status:${NC}         ${GREEN}✅ Valid ($days days remaining)${NC}"
+            ;;
+        warning:*)
+            days="${status#warning:}"
+            echo -e "   ${WHITE}Status:${NC}         ${YELLOW}⚠️  Renewal recommended ($days days remaining)${NC}"
+            ;;
+        expiring_soon:*)
+            days="${status#expiring_soon:}"
+            echo -e "   ${WHITE}Status:${NC}         ${RED}🔴 Expiring soon! ($days days remaining)${NC}"
+            ;;
+        expired)
+            echo -e "   ${WHITE}Status:${NC}         ${RED}❌ EXPIRED${NC}"
+            ;;
+        selfsigned)
+            echo -e "   ${WHITE}Status:${NC}         ${YELLOW}⚠️  Self-signed / local CA — not publicly trusted${NC}"
+            ;;
+        mismatch)
+            echo -e "   ${WHITE}Status:${NC}         ${YELLOW}⚠️  Issued for a different domain${NC}"
+            ;;
+        *)
+            echo -e "   ${WHITE}Status:${NC}         ${YELLOW}⚠️  Unknown${NC}"
+            ;;
+    esac
+
+    echo
+}
+
+# Certificate block for `status`: works for Nginx, manual-SSL Caddy and
+# ACME Caddy (whose certificate lives in the Docker volume).
+show_domain_certificate_info() {
+    local domain="$1"
+    local tmp
+    tmp=$(mktemp 2>/dev/null) || return 1
+    load_domain_certificate "$domain" > "$tmp"
+    if [ -s "$tmp" ]; then
+        show_ssl_certificate_info "$tmp" "$domain" "$DOMAIN_CERT_SOURCE"
+    else
+        echo -e "${WHITE}🔐 SSL Certificate Information${NC}"
+        echo -e "${GRAY}$(printf '─%.0s' $(seq 1 40))${NC}"
+        echo -e "   ${RED}❌ No certificate issued for ${domain:-this domain} yet${NC}"
+        if [ "$WEB_SERVER" = "nginx" ]; then
+            echo -e "${GRAY}   Obtain one with: ${CYAN}$APP_NAME renew-ssl${NC}"
+        else
+            echo -e "${GRAY}   Caddy requests it on start (needs :80 reachable + correct DNS).${NC}"
+            echo -e "${GRAY}   Watch: ${CYAN}$APP_NAME logs${NC}${GRAY}   Force: ${CYAN}$APP_NAME reissue-cert${NC}"
+        fi
+        echo
+    fi
+    rm -f "$tmp"
+}
+
+
+# Parse command line arguments
+COMMAND=""
+ARGS=()
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --help|-h)
+            # show_help is defined further down; dispatch it with the commands.
+            COMMAND="help"
+            break
+            ;;
+        --version|-v)
+            echo "Selfsteal Management Script v$SCRIPT_VERSION"
+            exit 0
+            ;;
+        --nginx)
+            WEB_SERVER="nginx"
+            WEB_SERVER_EXPLICIT=true
+            shift
+            ;;
+        --caddy)
+            WEB_SERVER="caddy"
+            WEB_SERVER_EXPLICIT=true
+            shift
+            ;;
+        --acme-port)
+            # Deprecated no-op: certificates are validated over HTTP-01 on port 80
+            if [[ "${2:-}" =~ ^[0-9]+$ ]]; then
+                ACME_PORT_DEPRECATED="$2"
+                log_warning "--acme-port is ignored: certificates use HTTP-01 on port 80"
+                shift 2
+            else
+                log_error "--acme-port requires a port number (deprecated and ignored)"
+                exit 1
+            fi
+            ;;
+        --acme-port=*)
+            ACME_PORT_DEPRECATED="${1#*=}"
+            if ! [[ "$ACME_PORT_DEPRECATED" =~ ^[0-9]+$ ]]; then
+                log_error "--acme-port requires a port number (deprecated and ignored)"
+                exit 1
+            fi
+            log_warning "--acme-port is ignored: certificates use HTTP-01 on port 80"
+            shift
+            ;;
+        --debug)
+            # Already handled at the top of the script
+            shift
+            ;;
+        --tcp)
+            # Use TCP port instead of Unix socket (nginx only)
+            USE_SOCKET=false
+            SOCKET_MODE_FLAG="--tcp"
+            shift
+            ;;
+        --socket)
+            # Use Unix socket (default for nginx)
+            USE_SOCKET=true
+            SOCKET_MODE_FLAG="--socket"
+            shift
+            ;;
+        --h3|--quic|--enable-h3)
+            # Enable HTTP/3 (QUIC) in Caddy (off by default; Reality is TCP-only)
+            ENABLE_H3=true
+            shift
+            ;;
+        --no-randomize|--no-mutate)
+            # Disable per-install template mutation (serve templates as downloaded)
+            RANDOMIZE_TEMPLATE=false
+            shift
+            ;;
+        --force|-f)
+            # Force mode - skip DNS validation and interactive prompts
+            FORCE_MODE=true
+            shift
+            ;;
+        --domain)
+            if [ -n "$2" ] && [[ ! "$2" =~ ^- ]]; then
+                FORCE_DOMAIN=$(printf '%s' "$2" | tr '[:upper:]' '[:lower:]')
+                if ! is_valid_domain "$FORCE_DOMAIN"; then
+                    log_error "--domain: '$2' is not a valid domain name"
+                    exit 1
+                fi
+                shift 2
+            else
+                log_error "--domain requires a domain name"
+                exit 1
+            fi
+            ;;
+        --domain=*)
+            FORCE_DOMAIN=$(printf '%s' "${1#*=}" | tr '[:upper:]' '[:lower:]')
+            if [ -z "$FORCE_DOMAIN" ]; then
+                log_error "--domain requires a domain name"
+                exit 1
+            fi
+            if ! is_valid_domain "$FORCE_DOMAIN"; then
+                log_error "--domain: '${1#*=}' is not a valid domain name"
+                exit 1
+            fi
+            shift
+            ;;
+        --port)
+            if [ -n "$2" ] && [[ "$2" =~ ^[0-9]+$ ]]; then
+                FORCE_PORT="$2"
+                shift 2
+            else
+                log_error "--port requires a valid port number"
+                exit 1
+            fi
+            ;;
+        --port=*)
+            FORCE_PORT="${1#*=}"
+            if ! [[ "$FORCE_PORT" =~ ^[0-9]+$ ]]; then
+                log_error "--port requires a valid port number"
+                exit 1
+            fi
+            shift
+            ;;
+        --template)
+            if [ -n "$2" ] && [[ "$2" =~ ^[0-9]+$ ]]; then
+                FORCE_TEMPLATE="$2"
+                CONTENT_MODE="template"
+                CONTENT_MODE_EXPLICIT=true
+                shift 2
+            else
+                log_error "--template requires a template number (1-11)"
+                exit 1
+            fi
+            ;;
+        --template=*)
+            FORCE_TEMPLATE="${1#*=}"
+            if ! [[ "$FORCE_TEMPLATE" =~ ^[0-9]+$ ]]; then
+                log_error "--template requires a template number (1-11)"
+                exit 1
+            fi
+            CONTENT_MODE="template"
+            CONTENT_MODE_EXPLICIT=true
+            shift
+            ;;
+        --api-stub)
+            CONTENT_MODE="api-stub"
+            CONTENT_MODE_EXPLICIT=true
+            shift
+            ;;
+        --trojan-fallback)
+            TROJAN_FALLBACK=true
+            TROJAN_FALLBACK_EXPLICIT=true
+            shift
+            ;;
+        --no-trojan-fallback)
+            TROJAN_FALLBACK=false
+            TROJAN_FALLBACK_EXPLICIT=true
+            shift
+            ;;
+        --external-cert)
+            # Works with both web servers. Caddy: acme.sh replaces the built-in ACME
+            # (the two would conflict). Nginx: acme.sh already owns the cert, so it is
+            # only shared with remnanode and remnanode is restarted on renewal.
+            EXTERNAL_CERT=true
+            EXTERNAL_CERT_EXPLICIT=true
+            shift
+            ;;
+        --no-external-cert)
+            EXTERNAL_CERT=false
+            EXTERNAL_CERT_EXPLICIT=true
+            shift
+            ;;
+        --remnanode-container)
+            if [[ "${2:-}" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]]; then
+                REMNANODE_CONTAINER="$2"
+                REMNANODE_CONTAINER_EXPLICIT=true
+                shift 2
+            else
+                log_error "--remnanode-container requires a container name (letters, digits, _ . -)"
+                exit 1
+            fi
+            ;;
+        --remnanode-container=*)
+            REMNANODE_CONTAINER="${1#*=}"
+            if ! [[ "$REMNANODE_CONTAINER" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]]; then
+                log_error "--remnanode-container requires a container name (letters, digits, _ . -)"
+                exit 1
+            fi
+            REMNANODE_CONTAINER_EXPLICIT=true
+            shift
+            ;;
+        --staging|--test-cert)
+            ACME_SERVER="letsencrypt_test"
+            ACME_SERVER_EXPLICIT=true
+            shift
+            ;;
+        --acme-server)
+            if [[ "${2:-}" =~ ^[A-Za-z0-9][A-Za-z0-9_.:/-]*$ ]]; then
+                ACME_SERVER="$2"
+                ACME_SERVER_EXPLICIT=true
+                shift 2
+            else
+                log_error "--acme-server requires a CA name (e.g. letsencrypt, letsencrypt_test)"
+                exit 1
+            fi
+            ;;
+        --acme-server=*)
+            ACME_SERVER="${1#*=}"
+            if ! [[ "$ACME_SERVER" =~ ^[A-Za-z0-9][A-Za-z0-9_.:/-]*$ ]]; then
+                log_error "--acme-server requires a CA name (e.g. letsencrypt, letsencrypt_test)"
+                exit 1
+            fi
+            ACME_SERVER_EXPLICIT=true
+            shift
+            ;;
+        --trojan-fallback-port)
+            # Decimal 1-65535 without leading zeros (length is bounded by the regex)
+            if [[ "${2:-}" =~ ^[1-9][0-9]{0,4}$ ]] && [ "$2" -le 65535 ]; then
+                TROJAN_FALLBACK_PORT="$2"
+                TROJAN_FALLBACK=true
+                TROJAN_FALLBACK_EXPLICIT=true
+                shift 2
+            else
+                log_error "--trojan-fallback-port requires a port number (1-65535, no leading zeros)"
+                exit 1
+            fi
+            ;;
+        --trojan-fallback-port=*)
+            TROJAN_FALLBACK_PORT="${1#*=}"
+            if ! [[ "$TROJAN_FALLBACK_PORT" =~ ^[1-9][0-9]{0,4}$ ]] || [ "$TROJAN_FALLBACK_PORT" -gt 65535 ]; then
+                log_error "--trojan-fallback-port requires a port number (1-65535, no leading zeros)"
+                exit 1
+            fi
+            TROJAN_FALLBACK=true
+            TROJAN_FALLBACK_EXPLICIT=true
+            shift
+            ;;
+        --ssl-cert)
+            if [ -n "$2" ] && [[ ! "$2" =~ ^- ]]; then
+                MANUAL_SSL_CERT="$2"
+                shift 2
+            else
+                log_error "--ssl-cert requires a path to certificate file"
+                exit 1
+            fi
+            ;;
+        --ssl-cert=*)
+            MANUAL_SSL_CERT="${1#*=}"
+            if [ -z "$MANUAL_SSL_CERT" ]; then
+                log_error "--ssl-cert requires a path to certificate file"
+                exit 1
+            fi
+            shift
+            ;;
+        --ssl-key)
+            if [ -n "$2" ] && [[ ! "$2" =~ ^- ]]; then
+                MANUAL_SSL_KEY="$2"
+                shift 2
+            else
+                log_error "--ssl-key requires a path to key file"
+                exit 1
+            fi
+            ;;
+        --ssl-key=*)
+            MANUAL_SSL_KEY="${1#*=}"
+            if [ -z "$MANUAL_SSL_KEY" ]; then
+                log_error "--ssl-key requires a path to key file"
+                exit 1
+            fi
+            shift
+            ;;
+        -*)
+            log_error "Unknown option: $1"
+            echo "Use --help for usage information."
+            exit 1
+            ;;
+        *)
+            if [ -z "$COMMAND" ]; then
+                COMMAND="$1"
+            else
+                ARGS+=("$1")
+            fi
+            shift
+            ;;
+    esac
+done
+
+# Initialize web server configuration based on selection
+init_web_server_config() {
+    case "$WEB_SERVER" in
+        nginx)
+            CONTAINER_NAME="nginx-selfsteal"
+            VOLUME_PREFIX="nginx"
+            APP_DIR="/opt/nginx-selfsteal"
+            HTML_DIR="/opt/nginx-selfsteal/html"
+            WEB_SERVER_CONFIG_FILE="nginx.conf"
+            ;;
+        caddy|*)
+            CONTAINER_NAME="caddy-selfsteal"
+            VOLUME_PREFIX="caddy"
+            APP_DIR="/opt/caddy"
+            HTML_DIR="/opt/caddy/html"
+            WEB_SERVER_CONFIG_FILE="Caddyfile"
+            ;;
+    esac
+}
+
+# Detect existing installation
+detect_existing_installation() {
+    if [ -d "/opt/nginx-selfsteal" ] && [ -f "/opt/nginx-selfsteal/docker-compose.yml" ]; then
+        WEB_SERVER="nginx"
+    elif [ -d "/opt/caddy" ] && [ -f "/opt/caddy/docker-compose.yml" ]; then
+        WEB_SERVER="caddy"
+    fi
+    init_web_server_config
+}
+
+# Ask which web server to install when none was chosen by flag.
+# Asks only on a fresh host in an interactive terminal: --caddy/--nginx,
+# --force and non-interactive runs keep the old default (Caddy).
+# An existing installation is kept as the target, so a bare `install`
+# never offers to replace Nginx with Caddy by accident.
+installed_web_server_exists() {
+    [ -f "/opt/nginx-selfsteal/docker-compose.yml" ] || [ -f "/opt/caddy/docker-compose.yml" ]
+}
+
+stdin_is_terminal() {
+    [ -t 0 ]
+}
+
+select_web_server_interactive() {
+    [ "$WEB_SERVER_EXPLICIT" = true ] && return 0
+
+    if installed_web_server_exists; then
+        detect_existing_installation
+        return 0
+    fi
+
+    [ "$FORCE_MODE" = true ] && return 0
+    stdin_is_terminal || return 0
+
+    local nginx_mode="Unix socket"
+    [ "$USE_SOCKET" = false ] && nginx_mode="TCP"
+
+    echo -e "${WHITE}🌐 Select web server:${NC}"
+    echo -e "   ${WHITE}1)${NC} Caddy ${GRAY}(default; automatic SSL)${NC}"
+    echo -e "   ${WHITE}2)${NC} Nginx ${GRAY}($nginx_mode; quieter against active probing)${NC}"
+    echo
+
+    local choice
+    while true; do
+        read -r -p "Select option [1-2, Enter = 1]: " choice || choice=""
+        case "$choice" in
+            ""|1) WEB_SERVER="caddy"; break ;;
+            2)    WEB_SERVER="nginx"; break ;;
+            *)    echo -e "${RED}❌ Enter 1 or 2${NC}" ;;
+        esac
+    done
+    # WEB_SERVER_EXPLICIT stays false: the answer is per install attempt, so a
+    # cancelled install (or uninstall + install) in the menu asks again.
+    init_web_server_config
+    echo
+}
+
+# Initialize config
+init_web_server_config
+# Fetch IP address with fallback
+get_server_ip() {
+    local ip
+    ip=$(curl -s -4 --connect-timeout 5 ifconfig.io 2>/dev/null) || \
+    ip=$(curl -s -4 --connect-timeout 5 icanhazip.com 2>/dev/null) || \
+    ip=$(curl -s -4 --connect-timeout 5 ipecho.net/plain 2>/dev/null) || \
+    ip="127.0.0.1"
+    echo "${ip:-127.0.0.1}"
+}
+# help needs no network; skip the IP lookup so it prints at once offline.
+if [ "$COMMAND" = "help" ]; then
+    NODE_IP=""
+else
+    NODE_IP=$(get_server_ip)
+fi
+
+# Check if running as root
+check_running_as_root() {
+    if [ "${EUID:-$(id -u)}" -ne 0 ]; then
+        log_error "This script must be run as root (use sudo)"
+        exit 1
+    fi
+}
+
+# Check system requirements
+# Install Docker using official script
+install_docker() {
+    log_info "Installing Docker..."
+    echo -ne "${CYAN}📦 Installing Docker... ${NC}"
+    
+    # Run installation silently, capture output for error reporting
+    local install_log=$(mktemp)
+    if curl -fsSL https://get.docker.com 2>/dev/null | sh >"$install_log" 2>&1; then
+        rm -f "$install_log"
+        
+        # Start and enable Docker service
+        if command -v systemctl >/dev/null 2>&1; then
+            systemctl start docker >/dev/null 2>&1 || true
+            systemctl enable docker >/dev/null 2>&1 || true
+        fi
+        
+        log_success "Docker installed successfully"
+        echo -e "${GREEN}Done!${NC}"
+        return 0
+    else
+        echo -e "${RED}Failed!${NC}"
+        log_error "Failed to install Docker"
+        echo -e "${RED}❌ Installation failed. Error log:${NC}"
+        tail -20 "$install_log" 2>/dev/null
+        rm -f "$install_log"
+        return 1
+    fi
+}
+
+check_system_requirements() {
+    echo -e "${WHITE}🔍 Checking System Requirements${NC}"
+    echo -e "${GRAY}$(printf '─%.0s' $(seq 1 40))${NC}"
+    echo
+
+    local requirements_met=true
+
+    # Check Docker
+    if ! command -v docker >/dev/null 2>&1; then
+        echo -e "${YELLOW}⚠️  Docker is not installed${NC}"
+        echo -e "${CYAN}   Installing Docker automatically...${NC}"
+        echo
+        
+        if install_docker; then
+            local docker_version=$(docker --version | cut -d' ' -f3 | tr -d ',')
+            echo -e "${GREEN}✅ Docker installed: $docker_version${NC}"
+        else
+            echo -e "${RED}❌ Failed to install Docker${NC}"
+            echo -e "${GRAY}   Please install Docker manually: curl -fsSL https://get.docker.com | sh${NC}"
+            requirements_met=false
+        fi
+    else
+        local docker_version=$(docker --version | cut -d' ' -f3 | tr -d ',')
+        echo -e "${GREEN}✅ Docker installed: $docker_version${NC}"
+    fi
+
+    # Check Docker Compose (Docker 20.10+ includes compose as plugin)
+    if ! docker compose version >/dev/null 2>&1; then
+        echo -e "${YELLOW}⚠️  Docker Compose V2 is not available${NC}"
+        echo -e "${GRAY}   Note: Docker Compose V2 is included with modern Docker installations${NC}"
+        
+        # If Docker was just installed, it should have compose
+        if command -v docker >/dev/null 2>&1; then
+            echo -e "${GRAY}   Checking again after Docker installation...${NC}"
+            sleep 1
+            if docker compose version >/dev/null 2>&1; then
+                local compose_version=$(docker compose version --short 2>/dev/null || echo "unknown")
+                echo -e "${GREEN}✅ Docker Compose V2: $compose_version${NC}"
+            else
+                echo -e "${RED}❌ Docker Compose V2 is still not available${NC}"
+                requirements_met=false
+            fi
+        else
+            requirements_met=false
+        fi
+    else
+        local compose_version=$(docker compose version --short 2>/dev/null || echo "unknown")
+        echo -e "${GREEN}✅ Docker Compose V2: $compose_version${NC}"
+    fi
+
+    # Check curl
+    if ! command -v curl >/dev/null 2>&1; then
+        echo -e "${RED}❌ curl is not installed${NC}"
+        requirements_met=false
+    else
+        echo -e "${GREEN}✅ curl is available${NC}"
+    fi
+
+    # cron: acme.sh (Nginx auto-SSL, Caddy external-cert) won't install without crontab
+    # and keeps its renewal job there. Plain Caddy and --ssl-cert installs don't need it.
+    if { [ "$WEB_SERVER" = "nginx" ] && [ -z "$MANUAL_SSL_CERT" ]; } || [ "$EXTERNAL_CERT" = true ]; then
+        if ensure_cron_installed; then
+            echo -e "${GREEN}✅ cron is available (acme.sh auto-renewal)${NC}"
+        else
+            echo -e "${RED}❌ cron is required by acme.sh for automatic certificate renewal${NC}"
+            requirements_met=false
+        fi
+    fi
+
+    # Check available disk space
+    local available_space=$(df / | tail -1 | awk '{print $4}')
+    local available_gb=$((available_space / 1024 / 1024))
+    
+    if [ $available_gb -lt 1 ]; then
+        echo -e "${RED}❌ Insufficient disk space: ${available_gb}GB available${NC}"
+        requirements_met=false
+    else
+        echo -e "${GREEN}✅ Sufficient disk space: ${available_gb}GB available${NC}"
+    fi
+
+    echo
+
+    if [ "$requirements_met" = false ]; then
+        echo -e "${RED}❌ System requirements not met!${NC}"
+        return 1
+    else
+        echo -e "${GREEN}🎉 All system requirements satisfied!${NC}"
+        return 0
+    fi
+}
+
+
+validate_domain_dns() {
+    local domain="$1"
+    local server_ip="$2"
+    
+    echo -e "${WHITE}🔍 Validating DNS Configuration${NC}"
+    echo -e "${GRAY}$(printf '─%.0s' $(seq 1 40))${NC}"
+    echo
+    
+    # Check if domain format is valid
+    if ! [[ "$domain" =~ ^[a-zA-Z0-9]([a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?)*$ ]]; then
+        echo -e "${RED}❌ Invalid domain format!${NC}"
+        echo -e "${GRAY}   Domain should be in format: subdomain.domain.com${NC}"
+        return 1
+    fi
+    
+    echo -e "${WHITE}📝 Domain:${NC} $domain"
+    echo -e "${WHITE}🖥️  Server IP:${NC} $server_ip"
+    echo
+    
+    # Check if dig is available
+    if ! command -v dig >/dev/null 2>&1; then
+        echo -e "${YELLOW}⚠️  Installing dig utility...${NC}"
+        if command -v apt-get >/dev/null 2>&1; then
+            apt-get update >/dev/null 2>&1
+            apt-get install -y dnsutils >/dev/null 2>&1
+        elif command -v yum >/dev/null 2>&1; then
+            yum install -y bind-utils >/dev/null 2>&1
+        elif command -v dnf >/dev/null 2>&1; then
+            dnf install -y bind-utils >/dev/null 2>&1
+        else
+            echo -e "${RED}❌ Cannot install dig utility automatically${NC}"
+            echo -e "${GRAY}   Please install manually: apt install dnsutils${NC}"
+            return 1
+        fi
+        
+        if ! command -v dig >/dev/null 2>&1; then
+            echo -e "${RED}❌ Failed to install dig utility${NC}"
+            return 1
+        fi
+        echo -e "${GREEN}✅ dig utility installed${NC}"
+        echo
+    fi
+    
+    # Perform DNS lookups
+    echo -e "${WHITE}🔍 Checking DNS Records:${NC}"
+    echo
+    
+    # Initialize dns_match to false
+    local dns_match="false"
+    
+    # A record check
+    echo -e "${GRAY}   Checking A record...${NC}"
+    local a_records=$(dig +short A "$domain" 2>/dev/null | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$')
+    
+    if [ -z "$a_records" ]; then
+        echo -e "${RED}   ❌ No A record found${NC}"
+        local dns_status="failed"
+    else
+        echo -e "${GREEN}   ✅ A record found:${NC}"
+        while IFS= read -r ip; do
+            echo -e "${GRAY}      → $ip${NC}"
+            if [ "$ip" = "$server_ip" ]; then
+                dns_match="true"
+            fi
+        done <<< "$a_records"
+    fi
+    
+    # AAAA record check (IPv6)
+    echo -e "${GRAY}   Checking AAAA record...${NC}"
+    local aaaa_records=$(dig +short AAAA "$domain" 2>/dev/null)
+    
+    if [ -z "$aaaa_records" ]; then
+        echo -e "${GRAY}   ℹ️  No AAAA record found (IPv6)${NC}"
+    else
+        echo -e "${GREEN}   ✅ AAAA record found:${NC}"
+        while IFS= read -r ip; do
+            echo -e "${GRAY}      → $ip${NC}"
+        done <<< "$aaaa_records"
+    fi
+    
+    # CNAME record check
+    echo -e "${GRAY}   Checking CNAME record...${NC}"
+    local cname_record=$(dig +short CNAME "$domain" 2>/dev/null)
+    
+    if [ -n "$cname_record" ]; then
+        echo -e "${GREEN}   ✅ CNAME record found:${NC}"
+        echo -e "${GRAY}      → $cname_record${NC}"
+        
+        # Check CNAME target
+        echo -e "${GRAY}   Resolving CNAME target...${NC}"
+        local cname_a_records=$(dig +short A "$cname_record" 2>/dev/null | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$')
+        
+        if [ -n "$cname_a_records" ]; then
+            echo -e "${GREEN}   ✅ CNAME target resolved:${NC}"
+            while IFS= read -r ip; do
+                echo -e "${GRAY}      → $ip${NC}"
+                if [ "$ip" = "$server_ip" ]; then
+                    dns_match="true"
+                fi
+            done <<< "$cname_a_records"
+        fi
+    else
+        echo -e "${GRAY}   ℹ️  No CNAME record found${NC}"
+    fi
+    
+    echo
+    
+    # DNS propagation check with multiple servers
+    echo -e "${WHITE}🌐 Checking DNS Propagation:${NC}"
+    echo
+    
+    local dns_servers=("8.8.8.8" "1.1.1.1" "208.67.222.222" "9.9.9.9")
+    local propagation_count=0
+    
+    for dns_server in "${dns_servers[@]}"; do
+        echo -e "${GRAY}   Checking via $dns_server...${NC}"
+        local remote_a=$(dig @"$dns_server" +short A "$domain" 2>/dev/null | head -1)
+        
+        if [ -n "$remote_a" ] && [[ "$remote_a" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            if [ "$remote_a" = "$server_ip" ]; then
+                echo -e "${GREEN}   ✅ $remote_a (matches server)${NC}"
+                ((propagation_count++))
+            else
+                echo -e "${YELLOW}   ⚠️  $remote_a (different IP)${NC}"
+            fi
+        else
+            echo -e "${RED}   ❌ No response${NC}"
+        fi
+    done
+    
+    echo
+    
+    # Port availability check (только важные для Reality)
+    echo -e "${WHITE}🔧 Checking Port Availability:${NC}"
+    echo
+    
+    # Check if port 443 is free (should be free for Xray)
+    echo -e "${GRAY}   Checking port 443 availability...${NC}"
+    if ss -tlnp | grep -q ":443 "; then
+        echo -e "${YELLOW}   ⚠️  Port 443 is occupied${NC}"
+        echo -e "${GRAY}      This port will be needed for Xray Reality${NC}"
+        local port_info=$(ss -tlnp | grep ":443 " | head -1 | awk '{print $1, $4}')
+        echo -e "${GRAY}      Current: $port_info${NC}"
+    else
+        echo -e "${GREEN}   ✅ Port 443 is available for Xray${NC}"
+    fi
+    
+    # Check if port 80 is free (used for HTTP redirects)
+    echo -e "${GRAY}   Checking port 80 availability...${NC}"
+    if ss -tlnp | grep -q ":80 "; then
+        echo -e "${YELLOW}   ⚠️  Port 80 is occupied${NC}"
+        echo -e "${GRAY}      Port 80 is required for certificate validation (HTTP-01) and HTTP → HTTPS redirects${NC}"
+        local port80_occupied=$(ss -tlnp | grep ":80 " | head -1)
+        echo -e "${GRAY}      Current: $port80_occupied${NC}"
+    else
+        echo -e "${GREEN}   ✅ Port 80 is available for certificate validation (HTTP-01) and redirects${NC}"
+    fi
+    
+    echo
+    
+    # Summary and recommendations
+    echo -e "${WHITE}📋 DNS Validation Summary:${NC}"
+    echo -e "${GRAY}$(printf '─%.0s' $(seq 1 35))${NC}"
+    
+    if [ "$dns_match" = "true" ]; then
+        echo -e "${GREEN}✅ Domain correctly points to this server${NC}"
+        echo -e "${GREEN}✅ DNS propagation: $propagation_count/4 servers${NC}"
+        
+        if [ "$propagation_count" -ge 2 ]; then
+            echo -e "${GREEN}✅ DNS propagation looks good${NC}"
+            return 0
+        else
+            echo -e "${YELLOW}⚠️  DNS propagation is limited${NC}"
+            echo -e "${GRAY}   This might cause issues if needed${NC}"
+        fi
+    else
+        echo -e "${RED}❌ Domain does not point to this server${NC}"
+        echo -e "${GRAY}   Expected IP: $server_ip${NC}"
+        
+        if [ -n "$a_records" ]; then
+            echo -e "${GRAY}   Current IPs: $(echo "$a_records" | tr '\n' ' ')${NC}"
+        fi
+    fi
+    
+    echo
+    echo -e "${WHITE}🔧 Setup Requirements for Reality:${NC}"
+    echo -e "${GRAY}   • Domain must point to this server ✓${NC}"
+    echo -e "${GRAY}   • Port 443 must be free for Xray ✓${NC}"
+    echo -e "${GRAY}   • Port 80 will be used for HTTP → HTTPS redirects${NC}"
+    if [ "$WEB_SERVER" = "caddy" ]; then
+        echo -e "${GRAY}   • Caddy will serve content on internal port${NC}"
+    else
+        if [ "$USE_SOCKET" = true ]; then
+            echo -e "${GRAY}   • Nginx will use Unix socket: $SOCKET_PATH${NC}"
+        else
+            echo -e "${GRAY}   • Nginx will serve content on internal port${NC}"
+        fi
+    fi
+    echo -e "${GRAY}   • Configure Xray Reality AFTER installation${NC}"
+    
+    echo
+    
+    # Ask user decision
+    if [ "$dns_match" = "true" ] && [ "$propagation_count" -ge 2 ]; then
+        echo -e "${GREEN}🎉 DNS validation passed! Ready for installation.${NC}"
+        return 0
+    else
+        echo -e "${YELLOW}⚠️  DNS validation has warnings.${NC}"
+        echo
+        read -p "Do you want to continue anyway? [y/N]: " -r continue_anyway
+        
+        if [[ $continue_anyway =~ ^[Yy]$ ]]; then
+            echo -e "${YELLOW}⚠️  Continuing with installation despite DNS issues...${NC}"
+            return 0
+        else
+            echo -e "${GRAY}Installation cancelled. Please fix DNS configuration first.${NC}"
+            return 1
+        fi
+    fi
+}
+
+# ===== TESTABLE-BLOCK: caddy-api-stub =====
+# Print the handler lines of an API-stub site (JSON 401). $1 = indentation (default: one tab).
+caddy_api_stub_handler() {
+    local tab=$'\t'; local ind="${1:-$tab}"
+    printf '%sheader Content-Type application/json\n' "$ind"
+    printf '%srespond `%s` 401\n' "$ind" "$API_STUB_BODY"
+}
+
+# Print the body of one API-stub site: JSON 401, no access log.
+caddy_api_stub_respond() {
+    caddy_api_stub_handler
+    printf '\tlog off\n'
+}
+
+# acme.sh HTTP-01 webroot route: serves /.well-known/acme-challenge/* from the webroot
+# mounted at /var/www/html. It lives in a `handle` block so it wins over the redirect /
+# the 401 in the same site (redir and respond are sorted before handle otherwise).
+caddy_acme_webroot_handle() {
+    printf '\t# acme.sh HTTP-01 webroot (host: $HTML_DIR); must win over the redirect/stub\n'
+    printf '\thandle /.well-known/acme-challenge/* {\n\t\troot * /var/www/html\n\t\tfile_server\n\t}\n'
+}
+
+# Website-template Caddyfile (external-cert mode only): route the ACME challenge ahead of
+# the HTTP -> HTTPS redirect. Non-external Caddyfiles are never touched.
+caddy_template_add_acme_route() {
+    local cf="$1" tmp
+    tmp=$(mktemp "$cf.XXXXXX") || return 1
+    awk '
+        $0 == "\tredir https://{$SELF_STEAL_DOMAIN}{uri} permanent" && !done {
+            print "\t# acme.sh HTTP-01 webroot (host: $HTML_DIR); must win over the redirect"
+            print "\thandle /.well-known/acme-challenge/* {"
+            print "\t\troot * /var/www/html"
+            print "\t\tfile_server"
+            print "\t}"
+            print "\thandle {"
+            print "\t\tredir https://{$SELF_STEAL_DOMAIN}{uri} permanent"
+            print "\t}"
+            done = 1
+            next
+        }
+        { print }
+        END { exit(done ? 0 : 3) }
+    ' "$cf" > "$tmp" || { rm -f "${tmp:?}"; return 1; }
+    cat "$tmp" > "$cf"
+    rm -f "${tmp:?}"
+}
+
+# Write the API-stub Caddyfile ($1 = true for manual SSL certificates, $2 = true to
+# serve the acme.sh webroot on the HTTP site, external-cert mode).
+# The global block mirrors the website-template Caddyfile verbatim, so the
+# __CADDY_PROTOCOLS__ substitution and admin/log settings behave identically.
+write_api_stub_caddyfile() {
+    local use_manual_ssl="$1" acme_webroot="${2:-false}"
+    local cf="$APP_DIR/Caddyfile"
+
+    cat > "$cf" << 'EOF'
+{
+	https_port {$SELF_STEAL_PORT}
+	default_bind 127.0.0.1
+	servers {
+		protocols __CADDY_PROTOCOLS__
+		listener_wrappers {
+			proxy_protocol {
+				allow 127.0.0.1/32
+			}
+			tls
+		}
+	}
+	auto_https disable_redirects
+	# Disable the admin API (:2019). We never use `caddy reload`/admin here
+	# (Caddy is managed via docker compose), and its default bind resolves the
+	# hostname "localhost" — which fails under network_mode: host when the
+	# container has no 127.0.0.1 localhost entry, causing a boot loop.
+	admin off
+	log {
+		output file /var/log/caddy/access.log {
+			roll_size 10MB
+			roll_keep 5
+			roll_keep_for 720h
+		}
+		level ERROR
+		format json
+	}
+}
+
+EOF
+    {
+        printf 'http://{$SELF_STEAL_DOMAIN} {\n\tbind 0.0.0.0\n'
+        if [ "$acme_webroot" = true ]; then
+            caddy_acme_webroot_handle
+            printf '\thandle {\n'
+            caddy_api_stub_handler $'\t\t'
+            printf '\t}\n\tlog off\n'
+        else
+            caddy_api_stub_respond
+        fi
+        printf '}\n\n'
+
+        printf 'https://{$SELF_STEAL_DOMAIN} {\n'
+        if [ "$use_manual_ssl" = true ]; then
+            printf '\ttls /etc/caddy/ssl/fullchain.crt /etc/caddy/ssl/private.key\n'
+        fi
+        caddy_api_stub_respond
+        printf '}\n\n'
+
+        printf ':{$SELF_STEAL_PORT} {\n\ttls internal\n'
+        caddy_api_stub_respond
+        printf '}\n\n'
+
+        printf ':80 {\n\tbind 0.0.0.0\n'
+        caddy_api_stub_respond
+        printf '}\n'
+    } >> "$cf"
+
+    if [ "$use_manual_ssl" = true ]; then
+        log_success "Caddyfile created (API stub with manual SSL)"
+    else
+        log_success "Caddyfile created (API stub)"
+    fi
+}
+# Apply HTTP/3 toggle to the Caddyfile. Default = "h1 h2" (TCP-only, matches Reality + nginx).
+# --h3/--quic switches to "h1 h2 h3" and lets Caddy advertise/serve QUIC.
+apply_caddy_protocols() {
+    local caddy_protocols="h1 h2"
+    if [ "${ENABLE_H3:-false}" = true ]; then
+        caddy_protocols="h1 h2 h3"
+    fi
+    sed -i "s|__CADDY_PROTOCOLS__|$caddy_protocols|g" "$APP_DIR/Caddyfile"
+    if [ "$caddy_protocols" = "h1 h2" ]; then
+        log_info "HTTP/3 (QUIC) disabled — TCP-only profile (enable with --h3 if you need it)"
+    else
+        log_warning "HTTP/3 (QUIC) enabled — note: Reality forwards TCP only, so QUIC/UDP is still not actually served"
+    fi
+}
+
+# ===== END TESTABLE-BLOCK: caddy-api-stub =====
+
+# ===== TESTABLE-BLOCK: trojan-fallback =====
+# Validate the trojan fallback port against the HTTPS port ($1), 80 and 443.
+# Ports must be plain decimal 1-65535 without leading zeros.
+check_trojan_fallback_port() {
+    local https_port="$1" p="$TROJAN_FALLBACK_PORT"
+    if ! [[ "$p" =~ ^[1-9][0-9]{0,4}$ ]] || [ "$p" -gt 65535 ]; then
+        log_error "Invalid trojan fallback port: $p"
+        return 1
+    fi
+    if [ "$p" -eq 80 ] || [ "$p" -eq 443 ] || { [[ "$https_port" =~ ^[0-9]+$ ]] && [ "$p" -eq $((10#$https_port)) ]; }; then
+        log_error "Trojan fallback port ($p) collides with web/HTTPS port. Choose another via --trojan-fallback-port."
+        return 1
+    fi
+}
+
+# Append a plain-HTTP trojan fallback masking site to the Caddyfile.
+# Trojan terminates TLS itself, so its `fallbacks` dest must be plain HTTP.
+# Works for both auto-TLS and manual SSL (it never touches TLS settings).
+append_trojan_fallback_caddy() {
+    [ "$TROJAN_FALLBACK" = true ] || return 0
+    local cf="$APP_DIR/Caddyfile"
+    [ -f "$cf" ] || return 0
+    # Idempotent: don't add twice
+    grep -qF "Trojan fallback masking site" "$cf" 2>/dev/null && return 0
+    # NOTE: must be `http://:PORT`, NOT `http://127.0.0.1:PORT`. Trojan forwards the
+    # client's real Host header, so the block must match ANY host. A bare `:PORT`
+    # would also create a catch-all TLS automation policy that conflicts with the
+    # `:{SELF_STEAL_PORT} { tls internal }` block; the explicit `http://` scheme
+    # keeps it plain-HTTP (no TLS policy). It still binds loopback via default_bind.
+    # Xray trojan inbounds negotiate ALPN h2,http/1.1, so on fallback an HTTP/2 client speaks
+    # cleartext HTTP/2 (h2c, prior knowledge) to this port. Enable h2c explicitly for THIS
+    # listener only (the address-scoped `servers` option leaves the protocols of the other
+    # listeners untouched); h1 + h2c on one port means a single fallback dest covers both
+    # ALPNs. Only one global options block is allowed, so insert it into the existing one.
+    sed -i "0,/^{\$/s//{\n\tservers 127.0.0.1:$TROJAN_FALLBACK_PORT {\n\t\tprotocols h1 h2c\n\t}/" "$cf"
+    {
+        printf '\n# Trojan fallback masking site (plain HTTP, host-agnostic, loopback bind).\n'
+        printf '# Point trojan fallbacks -> 127.0.0.1:%s\n' "$TROJAN_FALLBACK_PORT"
+        printf 'http://:%s {\n' "$TROJAN_FALLBACK_PORT"
+        if [ "$CONTENT_MODE" = "api-stub" ]; then
+            caddy_api_stub_respond
+        else
+            printf '\troot * /var/www/html\n\ttry_files {path} /index.html\n\tfile_server\n\tlog off\n'
+        fi
+        printf '}\n'
+    } >> "$cf"
+    log_success "Trojan fallback site added to Caddyfile (127.0.0.1:$TROJAN_FALLBACK_PORT)"
+}
+
+# Write a plain-HTTP trojan fallback masking site as a separate nginx conf.d file.
+write_trojan_fallback_nginx() {
+    [ "$TROJAN_FALLBACK" = true ] || return 0
+    create_dir_safe "$APP_DIR/conf.d" || return 0
+    # `server_name _` already matches any Host (trojan forwards the real hostname),
+    # and listen 127.0.0.1 keeps it loopback-only.
+    # `http2 on` on a cleartext listener serves both HTTP/1.1 and h2c (prior knowledge),
+    # which is what Xray sends on fallback to clients that negotiated ALPN h2.
+    if [ "$CONTENT_MODE" = "api-stub" ]; then
+        cat > "$APP_DIR/conf.d/trojan-fallback.conf" <<EOF
+# Trojan fallback masking site (plain HTTP/1.1 + h2c, loopback). Trojan terminates TLS,
+# so its fallback dest must be plain HTTP. Point trojan fallbacks -> 127.0.0.1:$TROJAN_FALLBACK_PORT
+server {
+    listen 127.0.0.1:$TROJAN_FALLBACK_PORT;
+    http2 on;
+    server_name _;
+    access_log off;
+    default_type application/json;
+    return 401 '$API_STUB_BODY';
+}
+EOF
+    else
+        cat > "$APP_DIR/conf.d/trojan-fallback.conf" <<EOF
+# Trojan fallback masking site (plain HTTP/1.1 + h2c, loopback). Trojan terminates TLS,
+# so its fallback dest must be plain HTTP. Point trojan fallbacks -> 127.0.0.1:$TROJAN_FALLBACK_PORT
+server {
+    listen 127.0.0.1:$TROJAN_FALLBACK_PORT;
+    http2 on;
+    server_name _;
+    access_log off;
+    root /var/www/html;
+    index index.html;
+    location / {
+        try_files \$uri \$uri/ /index.html;
+    }
+}
+EOF
+    fi
+    log_success "Trojan fallback site added to nginx (127.0.0.1:$TROJAN_FALLBACK_PORT, HTTP/1.1 + h2c)"
+}
+# ===== END TESTABLE-BLOCK: trojan-fallback =====
+
+# Create Caddy configuration files
+create_caddy_config() {
+    local domain="$1"
+    local port="$2"
+    
+    # Determine if using manual SSL certificates.
+    # external-cert reuses the manual-SSL code path (explicit `tls` directive, so Caddy's
+    # built-in ACME is disabled) but the cert is issued by acme.sh into a shared host
+    # directory that is mounted read-only into Caddy AND remnanode, instead of being
+    # copied from user-supplied files.
+    local use_manual_ssl=false
+    local ssl_source="Automatic (Caddy internal)"
+    local ssl_volume_source="./ssl"        # host source for the /etc/caddy/ssl:ro mount
+    local shared_cert_dir=""
+    if [ "$EXTERNAL_CERT" = true ]; then
+        use_manual_ssl=true
+        ssl_source="External (acme.sh, shared with remnanode)"
+        shared_cert_dir="$SHARED_SSL_BASE/$domain"
+        ssl_volume_source="$shared_cert_dir"
+    elif [ -n "$MANUAL_SSL_CERT" ] && [ -n "$MANUAL_SSL_KEY" ]; then
+        use_manual_ssl=true
+        ssl_source="Manual (wildcard certificate)"
+    fi
+    
+    # Create .env file
+    cat > "$APP_DIR/.env" << EOF
+# Caddy for Reality Selfsteal Configuration
+# Web Server: Caddy
+# Domain Configuration
+SELF_STEAL_DOMAIN=$domain
+SELF_STEAL_PORT=$port
+
+# Generated on $(date)
+# Server IP: $NODE_IP
+# SSL: $ssl_source
+EOF
+    append_install_settings_env "$APP_DIR/.env"
+
+    log_success ".env file created"
+    
+    # Handle manual SSL certificates
+    if [ "$use_manual_ssl" = true ]; then
+        echo
+        echo -e "${WHITE}🔐 SSL Certificate Configuration${NC}"
+        echo -e "${GRAY}$(printf '─%.0s' $(seq 1 40))${NC}"
+        echo
+        
+        # Directory that holds the cert files Caddy loads (manual: copied into $APP_DIR/ssl;
+        # external-cert: issued by acme.sh into the shared dir)
+        local cert_check_dir="$APP_DIR/ssl"
+
+        if [ "$EXTERNAL_CERT" = true ]; then
+            cert_check_dir="$shared_cert_dir"
+            log_info "Shared certificate directory: $shared_cert_dir"
+
+            create_dir_safe "$SHARED_SSL_BASE" || return 1
+            create_dir_safe "$shared_cert_dir" || return 1
+            chmod 750 "$shared_cert_dir" 2>/dev/null || true
+
+            # The real certificate is issued by acme.sh AFTER the web server is up (HTTP-01
+            # through the webroot it serves on port 80). Until then Caddy starts with a
+            # temporary self-signed certificate; a real one that is already here is kept.
+            if ! write_bootstrap_cert "$shared_cert_dir" "$domain"; then
+                log_error "Could not create the temporary certificate in $shared_cert_dir"
+                return 1
+            fi
+            ensure_acme_webroot || return 1
+        else
+            log_info "Using manual SSL certificates..."
+
+            # Create SSL directory
+            create_dir_safe "$APP_DIR/ssl" || return 1
+
+            # Validate that files exist
+            if [ ! -f "$MANUAL_SSL_CERT" ]; then
+                log_error "SSL certificate file not found: $MANUAL_SSL_CERT"
+                return 1
+            fi
+            if [ ! -f "$MANUAL_SSL_KEY" ]; then
+                log_error "SSL key file not found: $MANUAL_SSL_KEY"
+                return 1
+            fi
+
+            # Copy certificates to SSL directory
+            cp "$MANUAL_SSL_CERT" "$APP_DIR/ssl/fullchain.crt" || {
+                log_error "Failed to copy SSL certificate"
+                return 1
+            }
+            cp "$MANUAL_SSL_KEY" "$APP_DIR/ssl/private.key" || {
+                log_error "Failed to copy SSL key"
+                return 1
+            }
+
+            # Set proper permissions
+            chmod 600 "$APP_DIR/ssl/private.key"
+            chmod 644 "$APP_DIR/ssl/fullchain.crt"
+
+            log_success "Manual SSL certificates installed"
+        fi
+
+        # Validate certificate matches domain (or is wildcard); the temporary bootstrap
+        # certificate is made for the domain and replaced shortly after
+        local cert_domain=""
+        if ! is_bootstrap_cert "$cert_check_dir/fullchain.crt"; then
+            cert_domain=$(openssl x509 -in "$cert_check_dir/fullchain.crt" -noout -subject 2>/dev/null | grep -oP 'CN\s*=\s*\K[^,]+' || true)
+        fi
+        
+        if [ -n "$cert_domain" ]; then
+            echo -e "${GRAY}   Certificate CN: $cert_domain${NC}"
+            
+            # Check if it's a wildcard that matches
+            if [[ "$cert_domain" == "*."* ]]; then
+                local wildcard_base="${cert_domain#\*.}"
+                if [[ "$domain" == *".$wildcard_base" ]] || [[ "$domain" == "$wildcard_base" ]]; then
+                    log_success "Wildcard certificate matches domain"
+                else
+                    log_warning "Wildcard certificate may not match domain $domain"
+                fi
+            elif [ "$cert_domain" != "$domain" ]; then
+                log_warning "Certificate CN ($cert_domain) doesn't match domain ($domain)"
+            else
+                log_success "Certificate matches domain"
+            fi
+        fi
+    fi
+
+    # Create docker-compose.yml with or without SSL volume
+    if [ "$use_manual_ssl" = true ]; then
+        cat > "$APP_DIR/docker-compose.yml" << EOF
+services:
+  caddy:
+    image: caddy:${CADDY_VERSION}
+    container_name: ${CONTAINER_NAME}
+    restart: unless-stopped
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile
+      - ${HTML_DIR}:/var/www/html
+      - ./logs:/var/log/caddy
+      - ${ssl_volume_source}:/etc/caddy/ssl:ro
+      - ${VOLUME_PREFIX}_data:/data
+      - ${VOLUME_PREFIX}_config:/config
+    env_file:
+      - .env
+    network_mode: "host"
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  ${VOLUME_PREFIX}_data:
+  ${VOLUME_PREFIX}_config:
+EOF
+        log_success "docker-compose.yml created (with manual SSL)"
+    else
+        cat > "$APP_DIR/docker-compose.yml" << EOF
+services:
+  caddy:
+    image: caddy:${CADDY_VERSION}
+    container_name: ${CONTAINER_NAME}
+    restart: unless-stopped
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile
+      - ${HTML_DIR}:/var/www/html
+      - ./logs:/var/log/caddy
+      - ${VOLUME_PREFIX}_data:/data
+      - ${VOLUME_PREFIX}_config:/config
+    env_file:
+      - .env
+    network_mode: "host"
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  ${VOLUME_PREFIX}_data:
+  ${VOLUME_PREFIX}_config:
+EOF
+        log_success "docker-compose.yml created"
+    fi
+
+    # Create Caddyfile - different config for manual vs automatic SSL
+    if [ "$CONTENT_MODE" = "api-stub" ]; then
+        # API stub: JSON 401 site blocks; same global block, so the protocols
+        # substitution below and the trojan fallback append apply to both modes.
+        write_api_stub_caddyfile "$use_manual_ssl" "$EXTERNAL_CERT"
+    elif [ "$use_manual_ssl" = true ]; then
+        # Caddyfile with manual SSL certificates
+        cat > "$APP_DIR/Caddyfile" << 'EOF'
+{
+	https_port {$SELF_STEAL_PORT}
+	default_bind 127.0.0.1
+	servers {
+		protocols __CADDY_PROTOCOLS__
+		listener_wrappers {
+			proxy_protocol {
+				allow 127.0.0.1/32
+			}
+			tls
+		}
+	}
+	auto_https disable_redirects
+	# Disable the admin API (:2019). We never use `caddy reload`/admin here
+	# (Caddy is managed via docker compose), and its default bind resolves the
+	# hostname "localhost" — which fails under network_mode: host when the
+	# container has no 127.0.0.1 localhost entry, causing a boot loop.
+	admin off
+	log {
+		output file /var/log/caddy/access.log {
+			roll_size 10MB
+			roll_keep 5
+			roll_keep_for 720h
+		}
+		level ERROR
+		format json
+	}
+}
+
+http://{$SELF_STEAL_DOMAIN} {
+	bind 0.0.0.0
+	redir https://{$SELF_STEAL_DOMAIN}{uri} permanent
+	log {
+		output file /var/log/caddy/redirect.log {
+			roll_size 5MB
+			roll_keep 3
+			roll_keep_for 168h
+		}
+	}
+}
+
+https://{$SELF_STEAL_DOMAIN} {
+	# Compression (gzip only) + headers to mirror the mainstream nginx profile.
+	# zstd Content-Encoding is rare on real sites; gzip matches the working nginx.
+	encode gzip
+	header {
+		-Server
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "SAMEORIGIN"
+		X-XSS-Protection "1; mode=block"
+	}
+	tls /etc/caddy/ssl/fullchain.crt /etc/caddy/ssl/private.key
+	root * /var/www/html
+	try_files {path} /index.html
+	file_server
+	log {
+		output file /var/log/caddy/access.log {
+			roll_size 10MB
+			roll_keep 5
+			roll_keep_for 720h
+		}
+		level ERROR
+	}
+}
+
+:{$SELF_STEAL_PORT} {
+	tls internal
+	respond 204
+	log off
+}
+
+:80 {
+	bind 0.0.0.0
+	respond 204
+	log off
+}
+EOF
+        if [ "$EXTERNAL_CERT" = true ]; then
+            # external-cert only: serve the acme.sh webroot ahead of the HTTP redirect
+            caddy_template_add_acme_route "$APP_DIR/Caddyfile" || { log_error "Could not add the ACME route to the Caddyfile"; return 1; }
+        fi
+        log_success "Caddyfile created (with manual SSL)"
+    else
+        # Caddyfile with automatic SSL (Caddy internal)
+        cat > "$APP_DIR/Caddyfile" << 'EOF'
+{
+	https_port {$SELF_STEAL_PORT}
+	default_bind 127.0.0.1
+	servers {
+		protocols __CADDY_PROTOCOLS__
+		listener_wrappers {
+			proxy_protocol {
+				allow 127.0.0.1/32
+			}
+			tls
+		}
+	}
+	auto_https disable_redirects
+	# Disable the admin API (:2019). We never use `caddy reload`/admin here
+	# (Caddy is managed via docker compose), and its default bind resolves the
+	# hostname "localhost" — which fails under network_mode: host when the
+	# container has no 127.0.0.1 localhost entry, causing a boot loop.
+	admin off
+	log {
+		output file /var/log/caddy/access.log {
+			roll_size 10MB
+			roll_keep 5
+			roll_keep_for 720h
+		}
+		level ERROR
+		format json
+	}
+}
+
+http://{$SELF_STEAL_DOMAIN} {
+	bind 0.0.0.0
+	redir https://{$SELF_STEAL_DOMAIN}{uri} permanent
+	log {
+		output file /var/log/caddy/redirect.log {
+			roll_size 5MB
+			roll_keep 3
+			roll_keep_for 168h
+		}
+	}
+}
+
+https://{$SELF_STEAL_DOMAIN} {
+	# Compression (gzip only) + headers to mirror the mainstream nginx profile.
+	# zstd Content-Encoding is rare on real sites; gzip matches the working nginx.
+	encode gzip
+	header {
+		-Server
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "SAMEORIGIN"
+		X-XSS-Protection "1; mode=block"
+	}
+	root * /var/www/html
+	try_files {path} /index.html
+	file_server
+	log {
+		output file /var/log/caddy/access.log {
+			roll_size 10MB
+			roll_keep 5
+			roll_keep_for 720h
+		}
+		level ERROR
+	}
+}
+
+:{$SELF_STEAL_PORT} {
+	tls internal
+	respond 204
+	log off
+}
+
+:80 {
+	bind 0.0.0.0
+	respond 204
+	log off
+}
+EOF
+        log_success "Caddyfile created"
+    fi
+
+    apply_caddy_protocols
+
+    append_trojan_fallback_caddy
+}
+
+# Create Nginx configuration files
+create_nginx_config() {
+    local domain="$1"
+    local port="$2"
+    
+    [ "$DEBUG_MODE" = true ] && echo "DEBUG: create_nginx_config started, domain=$domain, port=$port"
+    
+    # Create .env file
+    local connection_mode="socket"
+    local connection_target="$SOCKET_PATH"
+    if [ "$USE_SOCKET" != true ]; then
+        connection_mode="tcp"
+        connection_target="127.0.0.1:$port"
+    fi
+    
+    # Determine SSL source
+    local ssl_source="ACME (Let's Encrypt)"
+    if [ "$EXTERNAL_CERT" = true ]; then
+        ssl_source="External (acme.sh, shared with remnanode)"
+    elif [ -n "$MANUAL_SSL_CERT" ] && [ -n "$MANUAL_SSL_KEY" ]; then
+        ssl_source="Manual (wildcard certificate)"
+    fi
+    
+    cat > "$APP_DIR/.env" << EOF
+# Nginx for Reality Selfsteal Configuration
+# Web Server: Nginx
+# Domain Configuration
+SELF_STEAL_DOMAIN=$domain
+SELF_STEAL_PORT=$port
+
+# Connection Mode: $connection_mode
+# Xray target: $connection_target
+# xver: 1 (proxy_protocol v1)
+
+# Generated on $(date)
+# Server IP: $NODE_IP
+# SSL: $ssl_source
+EOF
+    append_install_settings_env "$APP_DIR/.env"
+
+    log_success ".env file created"
+    
+    [ "$DEBUG_MODE" = true ] && echo "DEBUG: Creating SSL directory"
+    
+    # Create SSL directory
+    create_dir_safe "$APP_DIR/ssl" || return 1
+    
+    # Create HTML directory for webroot (needed for ACME)
+    create_dir_safe "$HTML_DIR" || return 1
+    ensure_acme_webroot || return 1
+    
+    [ "$DEBUG_MODE" = true ] && echo "DEBUG: Directories created, starting SSL certificate process"
+    
+    # Obtain SSL certificate via ACME or use manual certificates
+    echo
+    echo -e "${WHITE}🔐 SSL Certificate Configuration${NC}"
+    echo -e "${GRAY}$(printf '─%.0s' $(seq 1 40))${NC}"
+    echo
+    
+    # Check if manual SSL certificates are provided
+    if [ -n "$MANUAL_SSL_CERT" ] && [ -n "$MANUAL_SSL_KEY" ]; then
+        log_info "Using manual SSL certificates..."
+        
+        # Validate that files exist
+        if [ ! -f "$MANUAL_SSL_CERT" ]; then
+            log_error "SSL certificate file not found: $MANUAL_SSL_CERT"
+            return 1
+        fi
+        if [ ! -f "$MANUAL_SSL_KEY" ]; then
+            log_error "SSL key file not found: $MANUAL_SSL_KEY"
+            return 1
+        fi
+        
+        # Copy certificates to SSL directory
+        cp "$MANUAL_SSL_CERT" "$APP_DIR/ssl/fullchain.crt" || {
+            log_error "Failed to copy SSL certificate"
+            return 1
+        }
+        cp "$MANUAL_SSL_KEY" "$APP_DIR/ssl/private.key" || {
+            log_error "Failed to copy SSL key"
+            return 1
+        }
+        
+        # Set proper permissions
+        chmod 600 "$APP_DIR/ssl/private.key"
+        chmod 644 "$APP_DIR/ssl/fullchain.crt"
+        
+        log_success "Manual SSL certificates installed"
+        
+        # Validate certificate matches domain (or is wildcard)
+        local cert_domain
+        cert_domain=$(openssl x509 -in "$APP_DIR/ssl/fullchain.crt" -noout -subject 2>/dev/null | grep -oP 'CN\s*=\s*\K[^,]+' || true)
+        
+        if [ -n "$cert_domain" ]; then
+            echo -e "${GRAY}   Certificate CN: $cert_domain${NC}"
+            
+            # Check if it's a wildcard that matches
+            if [[ "$cert_domain" == "*."* ]]; then
+                local wildcard_base="${cert_domain#\*.}"
+                if [[ "$domain" == *".$wildcard_base" ]] || [[ "$domain" == "$wildcard_base" ]]; then
+                    log_success "Wildcard certificate matches domain"
+                else
+                    log_warning "Wildcard certificate may not match domain $domain"
+                fi
+            elif [ "$cert_domain" != "$domain" ]; then
+                log_warning "Certificate CN ($cert_domain) doesn't match domain ($domain)"
+            else
+                log_success "Certificate matches domain"
+            fi
+        fi
+        
+        # Show certificate info
+        show_ssl_certificate_info "$APP_DIR/ssl/fullchain.crt" "$domain"
+    else
+        # acme.sh issues the real certificate AFTER the container is up (HTTP-01 through
+        # the webroot Nginx serves on port 80, see install_command). Until then Nginx
+        # starts with a temporary self-signed certificate; a still-valid real one from
+        # an earlier install is kept.
+        log_info "A Let's Encrypt certificate will be requested once Nginx is running (HTTP-01 on port 80)"
+        if ! write_bootstrap_cert "$APP_DIR/ssl" "$domain"; then
+            log_error "Could not create the temporary certificate in $APP_DIR/ssl"
+            return 1
+        fi
+    fi  # End of SSL certificate configuration (manual vs ACME)
+    
+    [ "$DEBUG_MODE" = true ] && echo "DEBUG: SSL certificate process completed, creating docker-compose.yml"
+
+    # Create docker-compose.yml with socket or TCP configuration
+    if [ "$USE_SOCKET" = true ]; then
+        cat > "$APP_DIR/docker-compose.yml" << EOF
+services:
+  nginx:
+    image: nginx:${NGINX_VERSION}
+    container_name: ${CONTAINER_NAME}
+    restart: unless-stopped
+    volumes:
+      - ./nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./conf.d:/etc/nginx/conf.d:ro
+      - ${HTML_DIR}:/var/www/html:ro
+      - ./logs:/var/log/nginx
+      - ./ssl:/etc/nginx/ssl:ro
+      - /dev/shm:/dev/shm
+    env_file:
+      - .env
+    network_mode: "host"
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+EOF
+        log_success "docker-compose.yml created (Unix socket mode)"
+    else
+        cat > "$APP_DIR/docker-compose.yml" << EOF
+services:
+  nginx:
+    image: nginx:${NGINX_VERSION}
+    container_name: ${CONTAINER_NAME}
+    restart: unless-stopped
+    volumes:
+      - ./nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./conf.d:/etc/nginx/conf.d:ro
+      - ${HTML_DIR}:/var/www/html:ro
+      - ./logs:/var/log/nginx
+      - ./ssl:/etc/nginx/ssl:ro
+    env_file:
+      - .env
+    network_mode: "host"
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+EOF
+        log_success "docker-compose.yml created (TCP port mode)"
+    fi
+    
+    # Create conf.d directory
+    create_dir_safe "$APP_DIR/conf.d" || return 1
+
+    # Create main nginx.conf
+    cat > "$APP_DIR/nginx.conf" << 'EOF'
+user nginx;
+worker_processes auto;
+worker_rlimit_nofile 65535;
+error_log /var/log/nginx/error.log warn;
+pid /var/run/nginx.pid;
+
+events {
+    worker_connections 4096;
+    use epoll;
+    multi_accept on;
+}
+
+http {
+    include /etc/nginx/mime.types;
+    default_type application/octet-stream;
+
+    log_format main '$remote_addr - $remote_user [$time_local] "$request" '
+                    '$status $body_bytes_sent "$http_referer" '
+                    '"$http_user_agent" "$http_x_forwarded_for"';
+
+    log_format proxy_protocol '$proxy_protocol_addr - $remote_user [$time_local] "$request" '
+                              '$status $body_bytes_sent "$http_referer" '
+                              '"$http_user_agent"';
+
+    access_log /var/log/nginx/access.log main;
+
+    # Performance optimizations
+    sendfile on;
+    tcp_nopush on;
+    tcp_nodelay on;
+    keepalive_timeout 65;
+    keepalive_requests 1000;
+    types_hash_max_size 2048;
+    server_tokens off;
+
+    # Buffer optimizations
+    client_body_buffer_size 16k;
+    client_header_buffer_size 1k;
+    client_max_body_size 8m;
+    large_client_header_buffers 4 8k;
+
+    # Open file cache for static files
+    open_file_cache max=10000 inactive=30s;
+    open_file_cache_valid 60s;
+    open_file_cache_min_uses 2;
+    open_file_cache_errors on;
+
+    # Gzip compression (aggressive)
+    gzip on;
+    gzip_vary on;
+    gzip_proxied any;
+    gzip_comp_level 6;
+    gzip_min_length 256;
+    gzip_buffers 16 8k;
+    gzip_types text/plain text/css text/xml text/javascript application/json application/javascript 
+               application/xml application/rss+xml application/atom+xml image/svg+xml
+               application/x-javascript application/xhtml+xml application/x-font-ttf
+               font/opentype image/x-icon;
+
+    include /etc/nginx/conf.d/*.conf;
+}
+EOF
+
+    log_success "nginx.conf created"
+
+    # Create site configuration based on socket or TCP mode
+    if [ "$USE_SOCKET" = true ]; then
+        # Unix socket configuration for Xray Reality
+        if [ "$CONTENT_MODE" = "api-stub" ]; then
+        cat > "$APP_DIR/conf.d/selfsteal.conf" << EOF
+# HTTP server - API stub and ACME challenge
+server {
+    listen 80 default_server;
+    listen [::]:80 default_server;
+    server_name $domain;
+
+    # ACME challenge for Let's Encrypt certificate renewal
+    location ^~ /.well-known/acme-challenge/ {
+        root /var/www/html;
+        default_type text/plain;
+        open_file_cache off;
+        try_files \$uri =404;
+    }
+
+    location / {
+        default_type application/json;
+        return 401 '$API_STUB_BODY';
+    }
+}
+
+# HTTPS server via Unix socket with proxy_protocol (for Xray Reality)
+# Xray forwards traffic to $SOCKET_PATH with xver: 1 (proxy_protocol v1)
+server {
+    listen unix:$SOCKET_PATH ssl proxy_protocol http2;
+    server_name $domain;
+
+    # SSL Configuration with ACME certificates
+    ssl_certificate /etc/nginx/ssl/fullchain.crt;
+    ssl_certificate_key /etc/nginx/ssl/private.key;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_ciphers ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305;
+    ssl_prefer_server_ciphers off;
+    ssl_session_cache shared:SSL:10m;
+    ssl_session_timeout 1d;
+    ssl_session_tickets off;
+
+    # OCSP Stapling (faster TLS handshake)
+    ssl_stapling on;
+    ssl_stapling_verify on;
+    resolver 1.1.1.1 8.8.8.8 valid=300s;
+    resolver_timeout 5s;
+
+    # Logging (proxy_protocol format includes real client IP)
+    access_log /var/log/nginx/access.log proxy_protocol;
+    error_log /var/log/nginx/error.log warn;
+
+    default_type application/json;
+    return 401 '$API_STUB_BODY';
+}
+EOF
+        else
+        cat > "$APP_DIR/conf.d/selfsteal.conf" << EOF
+# HTTP server - redirect and ACME challenge
+server {
+    listen 80 default_server;
+    listen [::]:80 default_server;
+    server_name $domain;
+    
+    # ACME challenge for Let's Encrypt certificate renewal
+    location ^~ /.well-known/acme-challenge/ {
+        root /var/www/html;
+        default_type text/plain;
+        open_file_cache off;
+        try_files \$uri =404;
+    }
+    
+    # Redirect all other traffic to HTTPS
+    location / {
+        return 301 https://\$host\$request_uri;
+    }
+}
+
+# HTTPS server via Unix socket with proxy_protocol (for Xray Reality)
+# Xray forwards traffic to $SOCKET_PATH with xver: 1 (proxy_protocol v1)
+server {
+    listen unix:$SOCKET_PATH ssl proxy_protocol http2;
+    server_name $domain;
+
+    # SSL Configuration with ACME certificates
+    ssl_certificate /etc/nginx/ssl/fullchain.crt;
+    ssl_certificate_key /etc/nginx/ssl/private.key;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_ciphers ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305;
+    ssl_prefer_server_ciphers off;
+    ssl_session_cache shared:SSL:10m;
+    ssl_session_timeout 1d;
+    ssl_session_tickets off;
+
+    # OCSP Stapling (faster TLS handshake)
+    ssl_stapling on;
+    ssl_stapling_verify on;
+    resolver 1.1.1.1 8.8.8.8 valid=300s;
+    resolver_timeout 5s;
+
+    # Logging (proxy_protocol format includes real client IP)
+    access_log /var/log/nginx/access.log proxy_protocol;
+    error_log /var/log/nginx/error.log warn;
+
+    # Root directory
+    root /var/www/html;
+    index index.html index.htm;
+
+    # Security headers
+    add_header X-Frame-Options "SAMEORIGIN" always;
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header X-XSS-Protection "1; mode=block" always;
+
+    location / {
+        try_files \$uri \$uri/ /index.html;
+    }
+
+    # Cache static files
+    location ~* \.(css|js|png|jpg|jpeg|gif|ico|svg|woff|woff2|ttf|eot)$ {
+        expires 30d;
+        add_header Cache-Control "public, immutable";
+    }
+}
+EOF
+        fi
+        log_success "Nginx site configuration created (Unix socket: $SOCKET_PATH)"
+        
+        # Show Xray configuration hint
+        echo
+        echo -e "${CYAN}📋 Xray Reality Configuration:${NC}"
+        echo -e "${GRAY}───────────────────────────────────────${NC}"
+        echo -e "${WHITE}   \"target\": \"$SOCKET_PATH\",${NC}"
+        echo -e "${WHITE}   \"xver\": 1${NC}"
+        echo -e "${GRAY}───────────────────────────────────────${NC}"
+        
+    else
+        # TCP port configuration
+        if [ "$CONTENT_MODE" = "api-stub" ]; then
+        cat > "$APP_DIR/conf.d/selfsteal.conf" << EOF
+# HTTP server - API stub and ACME challenge
+server {
+    listen 80 default_server;
+    listen [::]:80 default_server;
+    server_name $domain;
+
+    # ACME challenge for Let's Encrypt certificate renewal
+    location ^~ /.well-known/acme-challenge/ {
+        root /var/www/html;
+        default_type text/plain;
+        open_file_cache off;
+        try_files \$uri =404;
+    }
+
+    location / {
+        default_type application/json;
+        return 401 '$API_STUB_BODY';
+    }
+}
+
+# HTTPS server with proxy_protocol support (for Reality)
+# Port 443 is reserved for Xray - all HTTPS traffic comes via proxy_protocol
+server {
+    listen 127.0.0.1:$port ssl proxy_protocol http2;
+    server_name $domain;
+
+    # SSL Configuration with ACME certificates
+    ssl_certificate /etc/nginx/ssl/fullchain.crt;
+    ssl_certificate_key /etc/nginx/ssl/private.key;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_ciphers ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305;
+    ssl_prefer_server_ciphers off;
+    ssl_session_cache shared:SSL:10m;
+    ssl_session_timeout 1d;
+    ssl_session_tickets off;
+
+    # OCSP Stapling (faster TLS handshake)
+    ssl_stapling on;
+    ssl_stapling_verify on;
+    resolver 1.1.1.1 8.8.8.8 valid=300s;
+    resolver_timeout 5s;
+
+    # Logging (proxy_protocol format includes real client IP)
+    access_log /var/log/nginx/access.log proxy_protocol;
+    error_log /var/log/nginx/error.log warn;
+
+    default_type application/json;
+    return 401 '$API_STUB_BODY';
+}
+
+# Fallback server for direct port access (JSON 401)
+server {
+    listen 127.0.0.1:$port ssl default_server;
+    server_name _;
+
+    ssl_certificate /etc/nginx/ssl/fullchain.crt;
+    ssl_certificate_key /etc/nginx/ssl/private.key;
+
+    default_type application/json;
+    return 401 '$API_STUB_BODY';
+}
+EOF
+        else
+        cat > "$APP_DIR/conf.d/selfsteal.conf" << EOF
+# HTTP server - redirect and ACME challenge
+server {
+    listen 80 default_server;
+    listen [::]:80 default_server;
+    server_name $domain;
+    
+    # ACME challenge for Let's Encrypt certificate renewal
+    location ^~ /.well-known/acme-challenge/ {
+        root /var/www/html;
+        default_type text/plain;
+        open_file_cache off;
+        try_files \$uri =404;
+    }
+    
+    # Redirect all other traffic to HTTPS
+    location / {
+        return 301 https://\$host\$request_uri;
+    }
+}
+
+# HTTPS server with proxy_protocol support (for Reality)
+# Port 443 is reserved for Xray - all HTTPS traffic comes via proxy_protocol
+server {
+    listen 127.0.0.1:$port ssl proxy_protocol http2;
+    server_name $domain;
+
+    # SSL Configuration with ACME certificates
+    ssl_certificate /etc/nginx/ssl/fullchain.crt;
+    ssl_certificate_key /etc/nginx/ssl/private.key;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_ciphers ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305;
+    ssl_prefer_server_ciphers off;
+    ssl_session_cache shared:SSL:10m;
+    ssl_session_timeout 1d;
+    ssl_session_tickets off;
+
+    # OCSP Stapling (faster TLS handshake)
+    ssl_stapling on;
+    ssl_stapling_verify on;
+    resolver 1.1.1.1 8.8.8.8 valid=300s;
+    resolver_timeout 5s;
+
+    # Logging (proxy_protocol format includes real client IP)
+    access_log /var/log/nginx/access.log proxy_protocol;
+    error_log /var/log/nginx/error.log warn;
+
+    # Root directory
+    root /var/www/html;
+    index index.html index.htm;
+
+    # Security headers
+    add_header X-Frame-Options "SAMEORIGIN" always;
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header X-XSS-Protection "1; mode=block" always;
+
+    location / {
+        try_files \$uri \$uri/ /index.html;
+    }
+
+    # Cache static files
+    location ~* \.(css|js|png|jpg|jpeg|gif|ico|svg|woff|woff2|ttf|eot)$ {
+        expires 30d;
+        add_header Cache-Control "public, immutable";
+    }
+}
+
+# Fallback server for direct port access (returns 204)
+server {
+    listen 127.0.0.1:$port ssl default_server;
+    server_name _;
+
+    ssl_certificate /etc/nginx/ssl/fullchain.crt;
+    ssl_certificate_key /etc/nginx/ssl/private.key;
+
+    return 204;
+}
+EOF
+        fi
+        log_success "Nginx site configuration created (TCP port: $port)"
+        
+        # Show Xray configuration hint
+        echo
+        echo -e "${CYAN}📋 Xray Reality Configuration:${NC}"
+        echo -e "${GRAY}───────────────────────────────────────${NC}"
+        echo -e "${WHITE}   \"target\": \"127.0.0.1:$port\",${NC}"
+        echo -e "${WHITE}   \"xver\": 1${NC}"
+        echo -e "${GRAY}───────────────────────────────────────${NC}"
+    fi
+
+    write_trojan_fallback_nginx
+}
+
+# ===== TESTABLE-BLOCK: acme-install-flow =====
+# True when acme.sh owns this install's certificate: external-cert (Caddy or Nginx), or
+# Nginx without user-supplied certificate files.
+install_is_acme_managed() {
+    [ "$EXTERNAL_CERT" = true ] && return 0
+    [ "$WEB_SERVER" = "nginx" ] && [ -z "$MANUAL_SSL_CERT" ] && return 0
+    return 1
+}
+
+# Stop the services started by install_command (certificate could not be obtained).
+acme_stop_install_services() {
+    (cd "$APP_DIR" && docker compose down >/dev/null 2>&1) || true
+}
+
+# After `docker compose up`: get the real certificate from acme.sh and install it where
+# the web server (and, with external-cert, remnanode) reads it. $1 = domain.
+# Returns 1 when the install must be aborted. Failure handling:
+#   (a) a real certificate from an earlier install stays in use  -> warn, keep running
+#   (b) external-cert with only the temporary certificate        -> stop, remove it, abort
+#   (c) standard Nginx with only the temporary certificate       -> keep running self-signed
+#       only with --force or after an explicit "yes"; otherwise stop and abort
+acme_obtain_certificate_after_start() {
+    local domain="$1" cert_dir reload_cmd have_real=false
+    cert_dir=$(web_ssl_host_dir)
+    if [ "$EXTERNAL_CERT" = true ]; then
+        reload_cmd=$(external_cert_reload_cmd)
+    else
+        reload_cmd=$(acme_reload_cmd)
+    fi
+
+    if issue_ssl_certificate "$domain" "$cert_dir" "$reload_cmd"; then
+        setup_ssl_auto_renewal || log_warning "Automatic renewal is NOT configured; renew by hand with: $APP_NAME renew-ssl"
+        return 0
+    fi
+
+    if [ -s "$cert_dir/fullchain.crt" ] && ! is_bootstrap_cert "$cert_dir/fullchain.crt"; then
+        have_real=true
+    fi
+
+    if [ "$have_real" = true ]; then
+        # (a)
+        log_warning "Could not obtain a new certificate; the existing certificate in $cert_dir stays in use"
+        echo -e "${GRAY}   Retry later with: $APP_NAME renew-ssl${NC}"
+        setup_ssl_auto_renewal || true
+        return 0
+    fi
+
+    if [ "$EXTERNAL_CERT" = true ]; then
+        # (b)
+        log_error "Certificate issuance failed; stopping the services and removing the temporary certificate"
+        acme_stop_install_services
+        if is_bootstrap_cert "$cert_dir/fullchain.crt"; then
+            rm -f "${cert_dir:?}/fullchain.crt" "${cert_dir:?}/private.key"
+            rmdir "$cert_dir" 2>/dev/null || true
+        fi
+        echo -e "${GRAY}   Fix the problem (DNS, port 80 reachable from the internet) and run the install again.${NC}"
+        return 1
+    fi
+
+    # (c)
+    log_warning "No Let's Encrypt certificate: Nginx is running with a TEMPORARY SELF-SIGNED certificate"
+    echo -e "${GRAY}   Fix the problem (DNS, port 80 reachable from the internet), then run: $APP_NAME renew-ssl${NC}"
+    if [ "$FORCE_MODE" = true ]; then
+        log_warning "Force mode: keeping the self-signed certificate running (browser warnings expected)"
+        return 0
+    fi
+    local keep=""
+    if stdin_is_terminal; then
+        read -p "Keep running with the temporary self-signed certificate? [y/N]: " -r keep
+    fi
+    if [[ "$keep" =~ ^[Yy]$ ]]; then
+        return 0
+    fi
+    acme_stop_install_services
+    return 1
+}
+# ===== END TESTABLE-BLOCK: acme-install-flow =====
+
+# Install function
+install_command() {
+    check_running_as_root
+    
+    # Validate force mode requirements
+    if [ "$FORCE_MODE" = true ] && [ -z "$FORCE_DOMAIN" ]; then
+        log_error "Force mode requires --domain parameter"
+        echo -e "${GRAY}   Example: selfsteal --nginx --force --domain reality.example.com install${NC}"
+        return 1
+    fi
+    
+    clear
+    select_web_server_interactive
+    if [ "$WEB_SERVER" = "caddy" ] && [ -n "$SOCKET_MODE_FLAG" ]; then
+        log_warning "$SOCKET_MODE_FLAG applies to Nginx only, ignored for Caddy"
+    fi
+    local server_display_name
+    if [ "$WEB_SERVER" = "nginx" ]; then
+        server_display_name="Nginx"
+    else
+        server_display_name="Caddy"
+    fi
+    
+    echo -e "${WHITE}🚀 $server_display_name for Reality Selfsteal Installation${NC} - version: $SCRIPT_VERSION"
+    echo -e "${GRAY}$(printf '─%.0s' $(seq 1 50))${NC}"
+    echo -e "${CYAN}📦 Web Server: $server_display_name${NC}"
+    echo
+
+    # Check if already installed (any server)
+    local existing_install=""
+    if [ -d "/opt/caddy" ] && [ -f "/opt/caddy/docker-compose.yml" ]; then
+        existing_install="caddy"
+    fi
+    if [ -d "/opt/nginx-selfsteal" ] && [ -f "/opt/nginx-selfsteal/docker-compose.yml" ]; then
+        if [ -n "$existing_install" ]; then
+            # Both are installed - this shouldn't happen, but handle it
+            echo -e "${RED}❌ Error: Both Caddy and Nginx are installed!${NC}"
+            echo -e "${GRAY}   Please uninstall one of them first:${NC}"
+            echo -e "${GRAY}   selfsteal --caddy uninstall${NC}"
+            echo -e "${GRAY}   selfsteal --nginx uninstall${NC}"
+            return 1
+        fi
+        existing_install="nginx"
+    fi
+
+    # Default the content mode / trojan fallback / SSL mode to what the previous install
+    # used, unless flags override them (read before the old install is removed)
+    if [ -n "$existing_install" ]; then
+        local prev_env="/opt/caddy/.env"
+        [ "$existing_install" = "nginx" ] && prev_env="/opt/nginx-selfsteal/.env"
+        apply_previous_install_settings "$prev_env"
+    fi
+    # Contradicting SSL options are refused before anything is removed (also on a fresh host)
+    resolve_ssl_option_conflicts || return 1
+
+    if [ -n "$existing_install" ]; then
+        local existing_name
+        if [ "$existing_install" = "nginx" ]; then
+            existing_name="Nginx"
+        else
+            existing_name="Caddy"
+        fi
+        
+        # Check if trying to install the same server
+        if [ "$existing_install" = "$WEB_SERVER" ]; then
+            echo -e "${YELLOW}⚠️  $existing_name is already installed${NC}"
+            if [ "$WEB_SERVER_EXPLICIT" != true ] && [ "$FORCE_MODE" != true ]; then
+                local other_flag="--nginx"
+                [ "$existing_install" = "nginx" ] && other_flag="--caddy"
+                echo -e "${GRAY}   To switch web server: $APP_NAME $other_flag install${NC}"
+            fi
+            
+            # In force mode, automatically reinstall
+            if [ "$FORCE_MODE" = true ]; then
+                log_info "Force mode: reinstalling $existing_name..."
+                local remove_dir
+                if [ "$existing_install" = "nginx" ]; then
+                    remove_dir="/opt/nginx-selfsteal"
+                else
+                    remove_dir="/opt/caddy"
+                fi
+                cd "$remove_dir" 2>/dev/null && docker compose down 2>/dev/null || true
+                rm -rf "$remove_dir"
+                log_success "Existing installation removed"
+            else
+                echo
+                echo -e "${WHITE}Options:${NC}"
+                echo -e "   ${WHITE}1)${NC} ${GRAY}Reinstall $existing_name${NC}"
+                echo -e "   ${WHITE}2)${NC} ${GRAY}Cancel${NC}"
+            fi
+        else
+            # Trying to install different server
+            echo -e "${YELLOW}⚠️  $existing_name is already installed${NC}"
+            echo -e "${GRAY}   Only one web server can be installed at a time.${NC}"
+            
+            # In force mode, automatically replace
+            if [ "$FORCE_MODE" = true ]; then
+                log_info "Force mode: replacing $existing_name with $server_display_name..."
+                local remove_dir
+                if [ "$existing_install" = "nginx" ]; then
+                    remove_dir="/opt/nginx-selfsteal"
+                else
+                    remove_dir="/opt/caddy"
+                fi
+                cd "$remove_dir" 2>/dev/null && docker compose down 2>/dev/null || true
+                rm -rf "$remove_dir"
+                log_success "Existing installation removed"
+            else
+                echo
+                echo -e "${WHITE}Options:${NC}"
+                echo -e "   ${WHITE}1)${NC} ${GRAY}Replace $existing_name with $server_display_name${NC}"
+                echo -e "   ${WHITE}2)${NC} ${GRAY}Cancel installation${NC}"
+            fi
+        fi
+        
+        # Interactive mode - ask user
+        if [ "$FORCE_MODE" != true ]; then
+            echo
+            read -p "Select option [1-2]: " reinstall_choice
+        
+        case "$reinstall_choice" in
+            1)
+                echo
+                local remove_dir
+                if [ "$existing_install" = "nginx" ]; then
+                    remove_dir="/opt/nginx-selfsteal"
+                else
+                    remove_dir="/opt/caddy"
+                fi
+                
+                # Check for unexpected files before removal
+                local expected_files="docker-compose.yml|\.env|nginx\.conf|Caddyfile|html|logs|ssl|conf\.d"
+                local unexpected_files=$(find "$remove_dir" -maxdepth 1 -type f -o -type d | grep -v "^$remove_dir$" | xargs -I{} basename {} | grep -vE "^($expected_files)$" 2>/dev/null)
+                
+                if [ -n "$unexpected_files" ]; then
+                    echo -e "${YELLOW}⚠️  Found unexpected files/folders in $remove_dir:${NC}"
+                    echo -e "${GRAY}$(echo "$unexpected_files" | head -10 | sed 's/^/   • /')${NC}"
+                    local total_unexpected=$(echo "$unexpected_files" | wc -l | tr -d ' ')
+                    if [ "$total_unexpected" -gt 10 ]; then
+                        echo -e "${GRAY}   ... and $((total_unexpected - 10)) more${NC}"
+                    fi
+                    echo
+                    echo -e "${WHITE}Options:${NC}"
+                    echo -e "   ${WHITE}1)${NC} ${GRAY}Create backup and continue${NC}"
+                    echo -e "   ${WHITE}2)${NC} ${GRAY}Delete everything without backup${NC}"
+                    echo -e "   ${WHITE}3)${NC} ${GRAY}Cancel installation${NC}"
+                    echo
+                    read -p "Select option [1-3]: " backup_choice
+                    
+                    case "$backup_choice" in
+                        1)
+                            local backup_dir="/opt/selfsteal-backup-$(date +%Y%m%d-%H%M%S)"
+                            log_info "Creating backup at $backup_dir..."
+                            cp -r "$remove_dir" "$backup_dir"
+                            log_success "Backup created: $backup_dir"
+                            ;;
+                        2)
+                            log_warning "Proceeding without backup..."
+                            ;;
+                        *)
+                            echo -e "${GRAY}Installation cancelled${NC}"
+                            return 0
+                            ;;
+                    esac
+                fi
+                
+                log_warning "Removing existing $existing_name installation..."
+                cd "$remove_dir" 2>/dev/null && docker compose down 2>/dev/null || true
+                rm -rf "$remove_dir"
+                log_success "Existing installation removed"
+                echo
+                ;;
+            *)
+                echo -e "${GRAY}Installation cancelled${NC}"
+                return 0
+                ;;
+        esac
+        fi  # End of interactive mode block for existing install
+    fi
+
+    # Check system requirements
+    if ! check_system_requirements; then
+        return 1
+    fi
+
+    # Collect configuration
+    echo -e "${WHITE}📝 Configuration Setup${NC}"
+    echo -e "${GRAY}$(printf '─%.0s' $(seq 1 30))${NC}"
+    echo
+
+    # Domain configuration
+    local domain=""
+    local skip_dns_check=false
+    
+    # Force mode - use provided domain
+    if [ "$FORCE_MODE" = true ] && [ -n "$FORCE_DOMAIN" ]; then
+        domain="$FORCE_DOMAIN"
+        if ! is_valid_domain "$domain"; then
+            log_error "Invalid domain name: $domain"
+            return 1
+        fi
+        skip_dns_check=true
+        log_info "Force mode: using domain $domain"
+    else
+        echo -e "${WHITE}🌐 Domain Configuration${NC}"
+        echo -e "${GRAY}This domain should match your Xray Reality configuration (realitySettings.serverNames)${NC}"
+        echo
+    
+        while [ -z "$domain" ]; do
+            read -p "Enter your domain (e.g., reality.example.com): " domain
+            if [ -z "$domain" ]; then
+                log_error "Domain cannot be empty!"
+                continue
+            fi
+            domain=$(printf '%s' "$domain" | tr '[:upper:]' '[:lower:]')
+            if ! is_valid_domain "$domain"; then
+                log_error "Invalid domain name: $domain (use letters, digits, dots and hyphens, e.g. reality.example.com)"
+                domain=""
+                continue
+            fi
+
+            echo
+            echo -e "${WHITE}🔍 DNS Validation Options:${NC}"
+            echo -e "   ${WHITE}1)${NC} ${GRAY}Validate DNS configuration (recommended)${NC}"
+            echo -e "   ${WHITE}2)${NC} ${GRAY}Skip DNS validation (for testing/development)${NC}"
+            echo
+            
+            read -p "Select option [1-2]: " dns_choice
+            
+            case "$dns_choice" in
+                1)
+                    echo
+                    if ! validate_domain_dns "$domain" "$NODE_IP"; then
+                        echo
+                        read -p "Try a different domain? [Y/n]: " -r try_again
+                        if [[ ! $try_again =~ ^[Nn]$ ]]; then
+                            domain=""
+                            continue
+                        else
+                            return 1
+                        fi
+                    fi
+                    ;;
+                2)
+                    log_warning "Skipping DNS validation..."
+                    skip_dns_check=true
+                    ;;
+                *)
+                    log_error "Invalid option!"
+                    domain=""
+                    continue
+                    ;;
+            esac
+        done
+    fi  # End of interactive domain input
+
+    # Port configuration (skip for socket mode)
+    local port="$DEFAULT_PORT"
+    
+    # Force mode - use provided port if specified
+    if [ "$FORCE_MODE" = true ] && [ -n "$FORCE_PORT" ]; then
+        port="$FORCE_PORT"
+        log_info "Force mode: using port $port"
+    fi
+    
+    if [ "$WEB_SERVER" = "nginx" ] && [ "$USE_SOCKET" = true ]; then
+        # Socket mode - no port needed for Xray communication
+        if [ "$FORCE_MODE" != true ]; then
+            echo
+            echo -e "${WHITE}🔌 Connection Mode: Unix Socket${NC}"
+            echo -e "${GRAY}Socket path: $SOCKET_PATH${NC}"
+            echo -e "${GRAY}No TCP port configuration needed for Xray communication${NC}"
+        fi
+    elif [ "$FORCE_MODE" != true ]; then
+        echo
+        echo -e "${WHITE}🔌 Port Configuration${NC}"
+        echo -e "${GRAY}This port should match your Xray Reality configuration (realitySettings.dest)${NC}"
+        echo
+        
+        read -p "Enter HTTPS port (default: $DEFAULT_PORT): " input_port
+        if [ -n "$input_port" ]; then
+            port="$input_port"
+        fi
+    fi
+
+    # Validate port
+    if ! [[ "$port" =~ ^[0-9]+$ ]] || [ "$port" -lt 1 ] || [ "$port" -gt 65535 ]; then
+        log_error "Invalid port number!"
+        return 1
+    fi
+
+    # Content mode (interactive only: never without a TTY, with --force,
+    # --template or --api-stub)
+    if [ "$FORCE_MODE" != true ] && [ -z "$FORCE_TEMPLATE" ] && [ "$CONTENT_MODE" != "api-stub" ] && stdin_is_terminal; then
+        echo
+        echo -e "${WHITE}Content Mode${NC}"
+        echo -e "   ${WHITE}1)${NC} ${GRAY}Website template${NC}"
+        echo -e "   ${WHITE}2)${NC} ${GRAY}API stub (JSON 401 response)${NC}"
+        echo
+        read -p "Select content mode [1-2, default 1]: " content_choice
+        case "$content_choice" in
+            2)
+                CONTENT_MODE="api-stub"
+                ;;
+            *)
+                CONTENT_MODE="template"
+                ;;
+        esac
+    fi
+
+    # SSL certificate mode (interactive only: never without a TTY, with --force or when a
+    # flag already chose). external-cert shares ONE acme.sh certificate with remnanode so
+    # trojan/TLS inbounds can read it as a file.
+    if [ "$FORCE_MODE" != true ] && [ "$EXTERNAL_CERT" != true ] && [ "$EXTERNAL_CERT_EXPLICIT" != true ] \
+        && [ -z "$MANUAL_SSL_CERT" ] && stdin_is_terminal; then
+        local ssl_opt1_text="Standard: certificate stays with the web server (default)"
+        [ "$WEB_SERVER" = "caddy" ] && ssl_opt1_text="Automatic: Caddy manages its own certificate (default)"
+        echo
+        echo -e "${WHITE}SSL Certificate Mode${NC}"
+        echo -e "   ${WHITE}1)${NC} ${GRAY}${ssl_opt1_text}${NC}"
+        echo -e "   ${WHITE}2)${NC} ${GRAY}Shared cert via acme.sh: reuse in remnanode for trojan/TLS${NC}"
+        echo
+        read -p "Select SSL mode [1-2, default 1]: " ssl_mode_choice
+        if [ "$ssl_mode_choice" = "2" ]; then
+            EXTERNAL_CERT=true
+            echo
+            echo -e "${GRAY}   The certificate is issued to the web server and mounted read-only${NC}"
+            echo -e "${GRAY}   into remnanode (${REMNANODE_CERT_MOUNT_TARGET}) for trojan inbounds.${NC}"
+            if [ "$WEB_SERVER" = "caddy" ]; then
+                echo -e "${GRAY}   Host dir: $SHARED_SSL_BASE/<domain>/${NC}"
+            fi
+            echo
+            if [ "$ACME_SERVER_EXPLICIT" != true ]; then
+                read -p "Use Let's Encrypt STAGING first (recommended for a test run)? [y/N]: " ssl_staging_choice
+                if [[ "$ssl_staging_choice" =~ ^[Yy]$ ]]; then
+                    ACME_SERVER="letsencrypt_test"
+                fi
+            fi
+            if [ "$REMNANODE_CONTAINER_EXPLICIT" != true ]; then
+                read -p "remnanode container name [default: $REMNANODE_CONTAINER]: " ssl_node_name
+                if [ -n "$ssl_node_name" ]; then
+                    if [[ "$ssl_node_name" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]]; then
+                        REMNANODE_CONTAINER="$ssl_node_name"
+                    else
+                        log_warning "Invalid container name, using $REMNANODE_CONTAINER"
+                    fi
+                fi
+            fi
+            if [ "$TROJAN_FALLBACK_EXPLICIT" != true ]; then
+                echo
+                echo -e "${GRAY}   A trojan inbound terminates TLS itself, so its \`fallbacks\` target must be${NC}"
+                echo -e "${GRAY}   a PLAIN-HTTP site (not the HTTPS selfsteal site). Optionally serve one${NC}"
+                echo -e "${GRAY}   on 127.0.0.1 so probes to the trojan port see a real page, not a reset.${NC}"
+                read -p "Add a plain-HTTP trojan fallback site? [y/N]: " tf_choice
+                if [[ "$tf_choice" =~ ^[Yy]$ ]]; then
+                    TROJAN_FALLBACK=true
+                    read -p "Fallback site port [default: $TROJAN_FALLBACK_PORT]: " tf_port
+                    if [ -n "$tf_port" ]; then
+                        if [[ "$tf_port" =~ ^[1-9][0-9]{0,4}$ ]] && [ "$tf_port" -le 65535 ]; then
+                            TROJAN_FALLBACK_PORT="$tf_port"
+                        else
+                            log_warning "Invalid port, using default $TROJAN_FALLBACK_PORT"
+                        fi
+                    fi
+                fi
+            fi
+        fi
+    fi
+
+    # Guard against a trojan fallback port that collides with other listeners
+    if [ "$TROJAN_FALLBACK" = true ]; then
+        check_trojan_fallback_port "$port" || return 1
+    fi
+
+    # Summary
+    echo
+    echo -e "${WHITE}📋 Installation Summary${NC}"
+    echo -e "${GRAY}$(printf '─%.0s' $(seq 1 30))${NC}"
+    printf "   ${WHITE}%-20s${NC} ${GRAY}%s${NC}\n" "Web Server:" "$server_display_name"
+    printf "   ${WHITE}%-20s${NC} ${GRAY}%s${NC}\n" "Domain:" "$domain"
+    
+    if [ "$WEB_SERVER" = "nginx" ] && [ "$USE_SOCKET" = true ]; then
+        printf "   ${WHITE}%-20s${NC} ${GRAY}%s${NC}\n" "Connection:" "Unix Socket"
+        printf "   ${WHITE}%-20s${NC} ${GRAY}%s${NC}\n" "Socket Path:" "$SOCKET_PATH"
+    else
+        printf "   ${WHITE}%-20s${NC} ${GRAY}%s${NC}\n" "HTTPS Port:" "$port"
+    fi
+    
+    printf "   ${WHITE}%-20s${NC} ${GRAY}%s${NC}\n" "Installation Path:" "$APP_DIR"
+    printf "   ${WHITE}%-20s${NC} ${GRAY}%s${NC}\n" "HTML Path:" "$HTML_DIR"
+    printf "   ${WHITE}%-20s${NC} ${GRAY}%s${NC}\n" "Server IP:" "$NODE_IP"
+    if [ "$CONTENT_MODE" = "api-stub" ]; then
+        printf "   ${WHITE}%-20s${NC} ${GRAY}%s${NC}\n" "Content Mode:" "API stub (401)"
+    else
+        printf "   ${WHITE}%-20s${NC} ${GRAY}%s${NC}\n" "Content Mode:" "Website template"
+    fi
+    if [ "$TROJAN_FALLBACK" = true ]; then
+        printf "   ${WHITE}%-20s${NC} ${GRAY}%s${NC}\n" "Trojan Fallback:" "127.0.0.1:$TROJAN_FALLBACK_PORT (HTTP)"
+    fi
+    if [ "$EXTERNAL_CERT" = true ]; then
+        printf "   ${WHITE}%-20s${NC} ${GRAY}%s${NC}\n" "SSL Mode:" "Shared acme.sh cert, trojan-ready ($ACME_SERVER)"
+        printf "   ${WHITE}%-20s${NC} ${GRAY}%s${NC}\n" "Remnanode:" "$REMNANODE_CONTAINER (restarted on renewal)"
+    elif [ -n "$MANUAL_SSL_CERT" ]; then
+        printf "   ${WHITE}%-20s${NC} ${GRAY}%s${NC}\n" "SSL Mode:" "Manual certificate"
+    elif [ "$WEB_SERVER" = "caddy" ]; then
+        printf "   ${WHITE}%-20s${NC} ${GRAY}%s${NC}\n" "SSL Mode:" "Automatic (Caddy internal ACME)"
+    else
+        printf "   ${WHITE}%-20s${NC} ${GRAY}%s${NC}\n" "SSL Mode:" "acme.sh (Let's Encrypt)"
+    fi
+    local settings_change_line
+    while IFS= read -r settings_change_line; do
+        [ -n "$settings_change_line" ] || continue
+        printf "   ${WHITE}%-20s${NC} ${GRAY}%s${NC}\n" "Previous install:" "$settings_change_line"
+    done < <(describe_install_settings_changes)
+    
+    if [ "$skip_dns_check" = true ]; then
+        printf "   ${WHITE}%-20s${NC} ${YELLOW}%s${NC}\n" "DNS Validation:" "SKIPPED"
+    else
+        printf "   ${WHITE}%-20s${NC} ${GREEN}%s${NC}\n" "DNS Validation:" "PASSED"
+    fi
+    
+    # Show manual SSL certificate info if provided
+    if [ -n "$MANUAL_SSL_CERT" ] && [ -n "$MANUAL_SSL_KEY" ]; then
+        printf "   ${WHITE}%-20s${NC} ${CYAN}%s${NC}\n" "SSL Certificate:" "Manual (wildcard)"
+    fi
+    
+    echo
+
+    # In force mode, skip confirmation
+    if [ "$FORCE_MODE" != true ]; then
+        read -p "Proceed with installation? [Y/n]: " -r confirm
+        if [[ $confirm =~ ^[Nn]$ ]]; then
+            echo -e "${GRAY}Installation cancelled${NC}"
+            return 0
+        fi
+    else
+        log_info "Force mode: proceeding with installation..."
+    fi
+
+    # Create directories
+    echo
+    echo -e "${WHITE}📁 Creating Directory Structure${NC}"
+    echo -e "${GRAY}$(printf '─%.0s' $(seq 1 40))${NC}"
+    
+    create_dir_safe "$APP_DIR" || return 1
+    create_dir_safe "$HTML_DIR" || return 1
+    create_dir_safe "$APP_DIR/logs" || return 1
+
+    # Re-anchor the shell's CWD. When reinstalling from the menu, main_menu ran
+    # `cd "$APP_DIR"` and the reinstall then removed that directory, leaving the shell in
+    # a deleted inode; acme.sh's installer (and `docker compose` resolving ./Caddyfile)
+    # would then fail with "getcwd() failed: No such file or directory".
+    cd "$APP_DIR" 2>/dev/null || cd / 2>/dev/null || true
+    
+    log_success "Directories created"
+
+    # Create configuration files based on selected web server
+    echo
+    echo -e "${WHITE}⚙️  Creating Configuration Files${NC}"
+    echo -e "${GRAY}$(printf '─%.0s' $(seq 1 40))${NC}"
+
+    if [ "$WEB_SERVER" = "nginx" ]; then
+        create_nginx_config "$domain" "$port"
+    else
+        create_caddy_config "$domain" "$port"
+    fi
+
+    local selected_template=""
+    local selected_name=""
+    local installed_template=""
+    if [ "$CONTENT_MODE" = "api-stub" ]; then
+        echo
+        echo -e "${WHITE}API Stub Mode${NC}"
+        echo -e "${GRAY}HTTP/HTTPS requests will receive a JSON 401 response.${NC}"
+        installed_template="API stub (401)"
+    else
+    # Install random template instead of default HTML
+    echo
+    echo -e "${WHITE}🎨 Installing Template${NC}"
+    echo -e "${GRAY}$(printf '─%.0s' $(seq 1 35))${NC}"
+    
+    # List of available templates
+    local templates=("1" "2" "3" "4" "5" "6" "7" "8" "9" "10" "11")
+    local template_names=("10gag" "Convertit" "Converter" "Downloader" "FileCloud" "Games-site" "ModManager" "SpeedTest" "YouTube" "503 Error v1" "503 Error v2")
+    
+    
+    # Check if template was specified via --template flag
+    if [ -n "$FORCE_TEMPLATE" ]; then
+        if [[ "$FORCE_TEMPLATE" =~ ^[1-9]$|^1[01]$ ]]; then
+            selected_template="$FORCE_TEMPLATE"
+            selected_name="${template_names[$((FORCE_TEMPLATE - 1))]}"
+            log_info "Using specified template: $selected_name"
+        else
+            log_warning "Invalid template number ($FORCE_TEMPLATE), using random"
+            local random_index=$((RANDOM % ${#templates[@]}))
+            selected_template=${templates[$random_index]}
+            selected_name=${template_names[$random_index]}
+        fi
+    else
+        # Select random template
+        local random_index=$((RANDOM % ${#templates[@]}))
+        selected_template=${templates[$random_index]}
+        selected_name=${template_names[$random_index]}
+        echo -e "${CYAN}🎲 Selected template: ${selected_name}${NC}"
+    fi
+    echo
+    
+    if download_template "$selected_template"; then
+        log_success "Template installed successfully"
+        installed_template="$selected_name template"
+    else
+        log_warning "Failed to download template, creating fallback"
+        create_default_html
+        installed_template="Default template (fallback)"
+    fi
+    fi  # End of template install (skipped in API stub mode)
+
+    # Install management script
+    install_management_script
+
+    # Start services
+    echo
+    echo -e "${WHITE}🚀 Starting $server_display_name Services${NC}"
+    echo -e "${GRAY}$(printf '─%.0s' $(seq 1 30))${NC}"
+    
+    cd "$APP_DIR"
+    
+    # Validate configuration based on web server type
+    if [ "$WEB_SERVER" = "nginx" ]; then
+        # Check SSL certificates exist (a temporary self-signed one is created up front;
+        # the real one is requested from Let's Encrypt once Nginx is running)
+        if [ ! -f "$APP_DIR/ssl/fullchain.crt" ] || [ ! -f "$APP_DIR/ssl/private.key" ]; then
+            log_error "SSL certificates not found!"
+            echo -e "${YELLOW}   Missing files in: $APP_DIR/ssl/${NC}"
+            echo -e "${GRAY}   Expected: fullchain.crt and private.key${NC}"
+            echo
+            echo -e "${WHITE}   Possible causes and solutions:${NC}"
+            echo
+            echo -e "${YELLOW}   1. openssl is missing or the disk is full${NC}"
+            echo -e "${GRAY}      Check: openssl version; df -h $APP_DIR${NC}"
+            echo
+            echo -e "${YELLOW}   2. Manual certificate files were not copied${NC}"
+            echo -e "${GRAY}      Check: --ssl-cert / --ssl-key paths${NC}"
+            echo
+            echo -e "${CYAN}   Certificates are issued over HTTP-01 on port 80; after fixing the issue run: $APP_NAME install${NC}"
+            return 1
+        fi
+        
+        log_info "Validating Nginx configuration..."
+        local nginx_validate_rc=0
+        validate_nginx_config || nginx_validate_rc=$?
+        if [ "$nginx_validate_rc" -eq 0 ]; then
+            log_success "Nginx configuration is valid"
+        elif [ "$nginx_validate_rc" -eq 2 ]; then
+            log_warning "Pre-flight validation skipped (could not pull nginx:${NGINX_VERSION}); continuing — 'docker compose up' will report any real image error"
+        else
+            log_error "Invalid Nginx configuration"
+            echo -e "${YELLOW}💡 Check configuration in: $APP_DIR/conf.d/${NC}"
+            return 1
+        fi
+    else
+        log_info "Validating Caddyfile..."
+        if [ ! -f "$APP_DIR/Caddyfile" ]; then
+            log_error "Caddyfile not found at $APP_DIR/Caddyfile"
+            return 1
+        fi
+
+        local caddy_validate_rc=0
+        validate_caddyfile || caddy_validate_rc=$?
+        if [ "$caddy_validate_rc" -eq 0 ]; then
+            log_success "Caddyfile is valid"
+        elif [ "$caddy_validate_rc" -eq 2 ]; then
+            log_warning "Pre-flight validation skipped (could not pull caddy:${CADDY_VERSION}); continuing — 'docker compose up' will report any real image error"
+        else
+            log_error "Invalid Caddyfile configuration"
+            echo -e "${YELLOW}💡 Check syntax: $APP_NAME edit${NC}"
+            return 1
+        fi
+    fi
+
+    # acme.sh validates over HTTP-01 on port 80, served by the web server we start now:
+    # the port must be free for it
+    if install_is_acme_managed && command -v ss >/dev/null 2>&1; then
+        local port80_listeners
+        port80_listeners=$(ss -tlnpH 'sport = :80' 2>/dev/null || true)
+        if [ -n "$port80_listeners" ]; then
+            log_error "Port 80 is already in use; it is required for certificate validation (HTTP-01)"
+            echo -e "${GRAY}$(echo "$port80_listeners" | sed 's/^/   /')${NC}"
+            echo -e "${GRAY}   Stop the service using port 80 (or free it) and run the install again.${NC}"
+            local port80_continue=""
+            if [ "$FORCE_MODE" != true ] && stdin_is_terminal; then
+                read -p "Continue anyway? [y/N]: " -r port80_continue
+            fi
+            if [[ ! "$port80_continue" =~ ^[Yy]$ ]]; then
+                return 1
+            fi
+        fi
+    fi
+
+    # Ensure the runtime image is available (Docker Hub rate-limit / RU-block
+    # resilient) so `docker compose up` reuses a local image instead of pulling.
+    ensure_runtime_image || log_warning "Could not pre-fetch image; 'docker compose up' will attempt its own pull"
+    if docker compose up -d; then
+        log_success "$server_display_name services started successfully"
+    else
+        log_error "Failed to start $server_display_name services"
+        return 1
+    fi
+
+    # Real certificate from acme.sh (HTTP-01 through the webroot of the running server)
+    if install_is_acme_managed; then
+        acme_obtain_certificate_after_start "$domain" || return 1
+    fi
+
+    # Configure remnanode/Xray socket access if needed
+    if [ "$WEB_SERVER" = "nginx" ] && [ "$USE_SOCKET" = true ]; then
+        configure_remnanode_socket
+    fi
+
+    # Wire the shared certificate into remnanode (external-cert mode).
+    # Caddy issues into the shared dir; Nginx keeps acme.sh's file cert in $APP_DIR/ssl.
+    if [ "$EXTERNAL_CERT" = true ]; then
+        configure_remnanode_cert_volume "$(web_ssl_host_dir)"
+    fi
+
+    if [ "$TROJAN_FALLBACK" = true ]; then
+        echo
+        echo -e "${CYAN}🎭 Trojan fallback masking site is live on 127.0.0.1:$TROJAN_FALLBACK_PORT${NC}"
+        echo -e "${GRAY}   Add this to the trojan inbound \"settings\" in the panel so probes see a page:${NC}"
+        echo -e "${WHITE}     \"fallbacks\": [ { \"dest\": \"127.0.0.1:$TROJAN_FALLBACK_PORT\" } ]${NC}"
+    fi
+
+    # Installation complete
+    echo
+    echo -e "${GRAY}$(printf '─%.0s' $(seq 1 50))${NC}"
+    echo -e "${WHITE}🎉 Installation Completed Successfully!${NC}"
+    echo -e "${GRAY}$(printf '─%.0s' $(seq 1 50))${NC}"
+    echo
+    printf "   ${WHITE}%-20s${NC} ${GRAY}%s${NC}\n" "Web Server:" "$server_display_name"
+    printf "   ${WHITE}%-20s${NC} ${GRAY}%s${NC}\n" "Domain:" "$domain"
+    
+    # Show connection mode info for Nginx
+    if [ "$WEB_SERVER" = "nginx" ]; then
+        if [ "$USE_SOCKET" = true ]; then
+            printf "   ${WHITE}%-20s${NC} ${GRAY}%s${NC}\n" "Connection Mode:" "Unix Socket"
+            printf "   ${WHITE}%-20s${NC} ${GRAY}%s${NC}\n" "Socket Path:" "$SOCKET_PATH"
+        else
+            printf "   ${WHITE}%-20s${NC} ${GRAY}%s${NC}\n" "Connection Mode:" "TCP Port"
+            printf "   ${WHITE}%-20s${NC} ${GRAY}%s${NC}\n" "HTTPS Port:" "$port"
+        fi
+    else
+        printf "   ${WHITE}%-20s${NC} ${GRAY}%s${NC}\n" "HTTPS Port:" "$port"
+    fi
+    
+    printf "   ${WHITE}%-20s${NC} ${GRAY}%s${NC}\n" "Installation Path:" "$APP_DIR"
+    printf "   ${WHITE}%-20s${NC} ${GRAY}%s${NC}\n" "HTML Content:" "$HTML_DIR"
+    printf "   ${WHITE}%-20s${NC} ${GRAY}%s${NC}\n" "Installed Template:" "$installed_template"
+    printf "   ${WHITE}%-20s${NC} ${GRAY}%s${NC}\n" "Management Command:" "$APP_NAME"
+    echo
+    echo -e "${WHITE}📋 Next Steps:${NC}"
+    echo -e "${GRAY}   • Configure your Xray Reality with:${NC}"
+    echo -e "${GRAY}     - serverNames: [\"$domain\"]${NC}"
+    if [ "$WEB_SERVER" = "nginx" ]; then
+        if [ "$USE_SOCKET" = true ]; then
+            echo -e "${CYAN}     - target: \"$SOCKET_PATH\"${NC}"
+        else
+            echo -e "${CYAN}     - target: \"127.0.0.1:$port\"${NC}"
+        fi
+        echo -e "${CYAN}     - xver: 1${NC}"
+    else
+        # Caddy doesn't support proxy_protocol
+        echo -e "${CYAN}     - target: \"127.0.0.1:$port\"${NC}"
+        echo -e "${CYAN}     - xver: 0${NC}"
+    fi
+    echo -e "${GRAY}   • Change template: $APP_NAME template${NC}"
+    echo -e "${GRAY}   • Customize HTML content in: $HTML_DIR${NC}"
+    echo -e "${GRAY}   • Check status: $APP_NAME status${NC}"
+    echo -e "${GRAY}   • View logs: $APP_NAME logs${NC}"
+    echo -e "${GRAY}$(printf '─%.0s' $(seq 1 50))${NC}"
+}
+
+# Validate Nginx configuration
+validate_nginx_config() {
+    log_info "Validating Nginx configuration..."
+
+    # Make the image available locally (mirror fallback) before validating.
+    ensure_image "nginx:${NGINX_VERSION}" || true
+
+    local out
+    if out=$(docker run --rm \
+        -v "$APP_DIR/nginx.conf:/etc/nginx/nginx.conf:ro" \
+        -v "$APP_DIR/conf.d:/etc/nginx/conf.d:ro" \
+        -v "$APP_DIR/ssl:/etc/nginx/ssl:ro" \
+        nginx:${NGINX_VERSION} \
+        nginx -t 2>&1); then
+        return 0
+    fi
+
+    # A failed `docker run` due to a pull/registry problem is NOT a config error.
+    if echo "$out" | grep -qiE 'pull rate limit|unauthenticated pull|toomanyrequests|error from registry|manifest unknown|manifest for .* not found|not found: manifest|no such host|connection refused|i/o timeout|timeout exceeded|cannot connect to the docker daemon|denied'; then
+        echo -e "${YELLOW}⚠️  Could not validate: Docker failed to pull image nginx:${NGINX_VERSION}${NC}"
+        echo -e "${GRAY}   This is NOT an nginx config error (Docker Hub rate limit / block).${NC}"
+        return 2
+    fi
+
+    echo "$out" | tail -20
+    return 1
+}
+
+validate_caddyfile() {
+    echo -e "${BLUE}🔍 Validating Caddyfile...${NC}"
+
+    # Make the image available locally (with mirror fallback) so the validation
+    # `docker run` below reuses it instead of pulling from Docker Hub.
+    ensure_image "caddy:${CADDY_VERSION}" || true
+
+    # Загружаем переменные из .env файла для валидации
+    if [ -f "$APP_DIR/.env" ]; then
+        export $(grep -v '^#' "$APP_DIR/.env" | xargs)
+    fi
+    
+    # Проверяем, что обязательные переменные установлены
+    if [ -z "$SELF_STEAL_DOMAIN" ] || [ -z "$SELF_STEAL_PORT" ]; then
+        echo -e "${YELLOW}⚠️ Environment variables not set, using defaults for validation${NC}"
+        export SELF_STEAL_DOMAIN="example.com"
+        export SELF_STEAL_PORT="9443"
+    fi
+    
+    # Валидация с теми же volume что и в рабочем контейнере
+    local ssl_volume="" ssl_host_dir
+    ssl_host_dir="$(caddy_ssl_host_dir)"
+    if [ -d "$ssl_host_dir" ] && [ -f "$ssl_host_dir/fullchain.crt" ]; then
+        ssl_volume="-v $ssl_host_dir:/etc/caddy/ssl:ro"
+    fi
+
+    # Use the SAME image as the runtime container (docker-compose), not a
+    # separate "-alpine" tag — otherwise we pull a second image just to validate,
+    # doubling Docker Hub pulls and making rate-limit failures more likely.
+    local validate_output
+    if validate_output=$(docker run --rm \
+        -v "$APP_DIR/Caddyfile:/etc/caddy/Caddyfile:ro" \
+        -v "/etc/letsencrypt:/etc/letsencrypt:ro" \
+        -v "$APP_DIR/html:/var/www/html:ro" \
+        $ssl_volume \
+        -e "SELF_STEAL_DOMAIN=$SELF_STEAL_DOMAIN" \
+        -e "SELF_STEAL_PORT=$SELF_STEAL_PORT" \
+        caddy:${CADDY_VERSION} \
+        caddy validate --config /etc/caddy/Caddyfile 2>&1); then
+        echo -e "${GREEN}✅ Caddyfile is valid${NC}"
+        return 0
+    fi
+
+    # A failed `docker run` (Docker Hub rate limit, no network, missing image,
+    # daemon down) is NOT a Caddyfile error — don't mislabel it as invalid config.
+    if echo "$validate_output" | grep -qiE 'pull rate limit|unauthenticated pull|toomanyrequests|error from registry|manifest unknown|manifest for .* not found|not found: manifest|no such host|connection refused|i/o timeout|timeout exceeded|cannot connect to the docker daemon|denied'; then
+        echo -e "${YELLOW}⚠️  Could not validate: Docker failed to pull image caddy:${CADDY_VERSION}${NC}"
+        echo -e "${GRAY}   This is NOT a Caddyfile syntax error.${NC}"
+        echo -e "${GRAY}   Most likely a Docker Hub pull rate limit. Options:${NC}"
+        echo -e "${GRAY}     • docker login                # raises the pull limit${NC}"
+        echo -e "${GRAY}     • docker pull caddy:${CADDY_VERSION}   # warm the cache / retry${NC}"
+        echo -e "${GRAY}     • or wait for the limit to reset (~6h)${NC}"
+        return 2
+    fi
+
+    echo -e "${RED}❌ Invalid Caddyfile configuration${NC}"
+    echo "$validate_output" | tail -20
+    echo -e "${YELLOW}💡 Check syntax: $APP_NAME edit${NC}"
+    return 1
+}
+
+show_current_template_info() {
+    echo -e "${WHITE}📄 Current Template Information${NC}"
+    echo -e "${GRAY}$(printf '─%.0s' $(seq 1 35))${NC}"
+    echo
+    
+    if [ ! -d "$HTML_DIR" ] || [ ! "$(ls -A "$HTML_DIR" 2>/dev/null)" ]; then
+        echo -e "${GRAY}   No template installed${NC}"
+        return
+    fi
+    
+    # Проверить наличие основных файлов
+    if [ -f "$HTML_DIR/index.html" ]; then
+        local title=$(grep -o '<title>[^<]*</title>' "$HTML_DIR/index.html" 2>/dev/null | sed 's/<title>\|<\/title>//g' | head -1)
+        local meta_comment=$(grep -o '<!-- [a-f0-9]\{16\} -->' "$HTML_DIR/index.html" 2>/dev/null | head -1)
+        local file_count=$(find "$HTML_DIR" -type f | wc -l)
+        local total_size=$(du -sh "$HTML_DIR" 2>/dev/null | cut -f1)
+        
+        echo -e "${WHITE}   Title:${NC} ${GRAY}${title:-"Unknown"}${NC}"
+        echo -e "${WHITE}   Files:${NC} ${GRAY}$file_count${NC}"
+        echo -e "${WHITE}   Size:${NC} ${GRAY}$total_size${NC}"
+        echo -e "${WHITE}   Path:${NC} ${GRAY}$HTML_DIR${NC}"
+        
+        if [ -n "$meta_comment" ]; then
+            echo -e "${WHITE}   ID:${NC} ${GRAY}$meta_comment${NC}"
+        fi
+        
+        # Показать последнее изменение
+        local last_modified=$(stat -c %y "$HTML_DIR/index.html" 2>/dev/null | cut -d' ' -f1)
+        if [ -n "$last_modified" ]; then
+            echo -e "${WHITE}   Modified:${NC} ${GRAY}$last_modified${NC}"
+        fi
+    else
+        echo -e "${GRAY}   Custom or unknown template${NC}"
+        echo -e "${WHITE}   Path:${NC} ${GRAY}$HTML_DIR${NC}"
+    fi
+    echo
+}
+
+# ============================================
+# Template Mutation (anti-fingerprint)
+# ============================================
+# Makes every install byte-unique and slightly different in appearance so the
+# served decoy does NOT match the public sni-templates repo by hash/title/
+# structure, and strips known provenance leaks. Safe for the minified
+# React/Vite SPA shells most templates ship as: it never renames CSS classes
+# or reorders DOM (that would break the bundles) — uniqueness comes from
+# title/brand/meta/manifest changes, a per-install CSS hue rotation, byte
+# noise, cache-busters and a freshly generated favicon.
+randomize_template() {
+    local dir="$1"
+    [ -d "$dir" ] || return 0
+
+    # --- helpers ---------------------------------------------------------
+    _rt_hex() {  # _rt_hex N -> N random bytes as lowercase hex
+        local n="${1:-4}"
+        if command -v openssl >/dev/null 2>&1; then
+            openssl rand -hex "$n" 2>/dev/null && return 0
+        fi
+        head -c "$n" /dev/urandom 2>/dev/null | od -An -tx1 2>/dev/null | tr -d ' \n' && return 0
+        echo "$RANDOM$RANDOM$RANDOM"
+    }
+    _rt_pick() { local a=("$@"); echo "${a[RANDOM % ${#a[@]}]}"; }
+
+    log_info "Mutating template for per-install uniqueness (anti-fingerprint)..."
+
+    # --- 1. strip provenance / non-asset leaks --------------------------
+    # README.md ships the SmallPoppa source URLs + wget instructions; .map
+    # files leak original sources; markdown/license are never served content.
+    find "$dir" -type f \( -iname '*.md' -o -iname '*.markdown' \
+        -o -iname 'LICENSE' -o -iname 'LICENSE.*' -o -iname '*.map' \
+        -o -iname '.gitignore' -o -iname '.gitattributes' \) -delete 2>/dev/null || true
+
+    # --- 2. per-install identity ----------------------------------------
+    local adjs=(Swift Bright Lumen Nimbus Vivid Prime Atlas Pulse Nova Quartz Onyx Vertex Cobalt Ember Drift Solace Zephyr Apex Halcyon Meridian Aero Cedar Indigo Mistral)
+    local nouns=(Cloud Vault Hub Forge Works Studio Labs Stream Desk Space Grid Port Wave Loop Stack Nest Spark Core Pixel Harbor Bay Field Crest Point)
+    local brand; brand="$(_rt_pick "${adjs[@]}") $(_rt_pick "${nouns[@]}")"
+    local short="${brand%% *}"
+    local tails=("$brand" "$brand — $(_rt_pick Home Dashboard Portal Online Service Cloud Center Access)" "$short · $(_rt_pick Files Media Tools Hub Suite)")
+    local new_title; new_title="$(_rt_pick "${tails[@]}")"
+    local descs=("Fast, simple and secure." "Your files, anywhere you go." "Built for speed and privacy." "Reliable service, every day." "Modern tools that just work." "Simple. Fast. Yours.")
+    local new_desc; new_desc="$(_rt_pick "${descs[@]}")"
+
+    # per-install color rotation: shift UI hue, counter-rotate media so photos
+    # stay correct. One injected <style> recolors any template, SPA or static.
+    local deg=$(( (RANDOM % 300) + 30 ))   # 30..329 degrees
+    local sat=$(( (RANDOM % 30) + 90 ))    # 90..119 percent
+    local cssv; cssv="$(_rt_hex 3)"
+
+    # --- 3. mutate HTML files -------------------------------------------
+    local f
+    while IFS= read -r -d '' f; do
+        sed -i "s#<title>[^<]*</title>#<title>${new_title}</title>#" "$f" 2>/dev/null || true
+        sed -i "s#MyWebSite#${brand}#g; s#MySite#${short}#g" "$f" 2>/dev/null || true
+        sed -i "s#\(name=[\"']description[\"'][^>]*content=\)[\"'][^\"']*[\"']#\1\"${new_desc}\"#Ig" "$f" 2>/dev/null || true
+        # drop external Google Fonts (off-box fetch + breaks if blocked in RU); system fonts take over
+        sed -i "/fonts\.googleapis\.com/d; /fonts\.gstatic\.com/d" "$f" 2>/dev/null || true
+        # neutralize phone-home IP beacon -> same-origin 404 -> existing fallback text
+        sed -i "s#https\?://api\.ipify\.org[^\"')]*#/_s/ip#g" "$f" 2>/dev/null || true
+        # fix the broken default Vite favicon reference
+        sed -i "s#/vite\.svg#/favicon.svg#g" "$f" 2>/dev/null || true
+        # cache-buster on local css/js refs (changes hash + request pattern)
+        sed -i -E "s#((href|src)=\"[^\"]*\.(css|js))(\?[^\"]*)?\"#\1?v=${cssv}\"#g" "$f" 2>/dev/null || true
+        # per-install color shift + byte noise, injected into <head>
+        sed -i "s#</head>#<style>html{filter:hue-rotate(${deg}deg) saturate(${sat}%)}img,picture,video,svg,canvas{filter:hue-rotate(-${deg}deg)}</style><!-- $(_rt_hex 6) --></head>#I" "$f" 2>/dev/null || true
+    done < <(find "$dir" -type f -iname '*.html' -print0 2>/dev/null)
+
+    # --- 4. mutate css/js: kill phone-home beacons + byte noise ---------
+    # The api.ipify.org beacon lives inside the minified JS bundle, not the
+    # HTML, so it must be neutralized here. Replaced with a same-origin path:
+    # the SPA fallback returns index.html, JSON parse fails, and the template's
+    # own .catch() shows its "IP unknown" text — no off-box request is made.
+    while IFS= read -r -d '' f; do
+        sed -i "s#https\?://api\.ipify\.org[^\"')]*#/_s/ip#g" "$f" 2>/dev/null || true
+        printf '\n/* %s */\n' "$(_rt_hex 6)" >> "$f" 2>/dev/null || true
+    done < <(find "$dir" -type f \( -iname '*.css' -o -iname '*.js' \) -print0 2>/dev/null)
+
+    # --- 5. clean random favicon (also removes svgjs.dev generator marker) -
+    local hue=$(( RANDOM % 360 ))
+    cat > "$dir/favicon.svg" <<SVG 2>/dev/null || true
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="hsl(${hue},68%,50%)"/><circle cx="32" cy="32" r="13" fill="hsl($(( (hue + 45) % 360 )),72%,90%)"/></svg>
+SVG
+
+    # --- 6. fix placeholder manifest brand ------------------------------
+    while IFS= read -r -d '' f; do
+        sed -i "s#MyWebSite#${brand}#g; s#MySite#${short}#g" "$f" 2>/dev/null || true
+    done < <(find "$dir" -type f \( -iname '*.webmanifest' -o -iname 'manifest.json' \) -print0 2>/dev/null)
+
+    log_success "Template mutated — brand: ${brand}, hue +${deg}° (unique per install)"
+    return 0
+}
+
+download_template() {
+    local template_type="$1"
+    local template_folder=""
+    local template_name=""
+    
+    # Получаем данные из регистра
+    if [[ -n "${TEMPLATE_FOLDERS[$template_type]:-}" ]]; then
+        template_folder="${TEMPLATE_FOLDERS[$template_type]}"
+        template_name="${TEMPLATE_NAMES[$template_type]}"
+    else
+        log_error "Unknown template type: $template_type"
+        return 1
+    fi
+    
+    echo -e "${WHITE}🎨 Downloading Template: $template_name${NC}"
+    echo -e "${GRAY}$(printf '─%.0s' $(seq 1 50))${NC}"
+    echo
+    
+    # Создаем директорию
+    create_dir_safe "$HTML_DIR" || return 1
+    rm -rf "${HTML_DIR:?}"/* 2>/dev/null || true
+    cd "$HTML_DIR" || return 1
+    
+    # Пробуем разные методы загрузки
+    if download_via_git "$template_folder"; then
+        [ "${RANDOMIZE_TEMPLATE:-true}" = true ] && randomize_template "$HTML_DIR"
+        setup_file_permissions
+        return 0
+    fi
+    
+    if download_via_api "$template_folder"; then
+        [ "${RANDOMIZE_TEMPLATE:-true}" = true ] && randomize_template "$HTML_DIR"
+        setup_file_permissions
+        return 0
+    fi
+    
+    if download_via_curl_fallback "$template_folder"; then
+        [ "${RANDOMIZE_TEMPLATE:-true}" = true ] && randomize_template "$HTML_DIR"
+        setup_file_permissions
+        return 0
+    fi
+    
+    log_error "Failed to download any files"
+    log_warning "Creating fallback template..."
+    create_fallback_html "$template_name"
+    return 1
+}
+
+# Download via git sparse-checkout
+download_via_git() {
+    local template_folder="$1"
+    
+    if ! command -v git >/dev/null 2>&1; then
+        return 1
+    fi
+    
+    echo -e "${WHITE}📦 Using Git for download...${NC}"
+    
+    local temp_dir="/tmp/selfsteal-template-$$"
+    create_dir_safe "$temp_dir" || return 1
+    
+    if ! git clone --filter=blob:none --sparse "https://github.com/celestialhq/obla-node-starter.git" "$temp_dir" 2>/dev/null; then
+        rm -rf "$temp_dir"
+        return 1
+    fi
+    
+    cd "$temp_dir" || { rm -rf "$temp_dir"; return 1; }
+    git sparse-checkout set "sni-templates/$template_folder" 2>/dev/null
+    
+    local source_path="$temp_dir/sni-templates/$template_folder"
+    if [ -d "$source_path" ] && cp -r "$source_path"/* "$HTML_DIR/" 2>/dev/null; then
+        local files_copied
+        files_copied=$(find "$HTML_DIR" -type f | wc -l)
+        log_success "Template files copied: $files_copied files"
+        rm -rf "$temp_dir"
+        show_download_summary "$files_copied" "${TEMPLATE_NAMES[$1]:-Template}"
+        return 0
+    fi
+    
+    rm -rf "$temp_dir"
+    return 1
+}
+
+# Download via GitHub API
+download_via_api() {
+    local template_folder="$1"
+    
+    if ! command -v wget >/dev/null 2>&1; then
+        return 1
+    fi
+    
+    echo -e "${WHITE}📦 Using wget for recursive download...${NC}"
+    
+    local api_url="https://api.github.com/repos/celestialhq/obla-node-starter/git/trees/main?recursive=1"
+    local tree_data
+    tree_data=$(curl -s "$api_url" 2>/dev/null)
+    
+    if [ -z "$tree_data" ] || ! echo "$tree_data" | grep -q '"path"'; then
+        return 1
+    fi
+    
+    log_success "Repository structure retrieved"
+    echo -e "${WHITE}📥 Downloading files...${NC}"
+    
+    local template_files
+    template_files=$(echo "$tree_data" | grep -o '"path":[^,]*' | sed 's/"path":"//' | sed 's/"//' | grep "^sni-templates/$template_folder/")
+    
+    local files_downloaded=0
+    
+    if [ -n "$template_files" ]; then
+        while IFS= read -r file_path; do
+            [ -z "$file_path" ] && continue
+            
+            local relative_path="${file_path#sni-templates/$template_folder/}"
+            local file_url="https://raw.githubusercontent.com/celestialhq/obla-node-starter/main/$file_path"
+            
+            local file_dir
+            file_dir=$(dirname "$relative_path")
+            [ "$file_dir" != "." ] && create_dir_safe "$file_dir"
+            
+            if wget -q "$file_url" -O "$relative_path" 2>/dev/null; then
+                echo -e "${GREEN}   ✅ $relative_path${NC}"
+                ((files_downloaded++))
+            fi
+        done <<< "$template_files"
+        
+        if [ $files_downloaded -gt 0 ]; then
+            show_download_summary "$files_downloaded" "${TEMPLATE_NAMES[$1]:-Template}"
+            return 0
+        fi
+    fi
+    
+    return 1
+}
+
+# Fallback download via curl
+download_via_curl_fallback() {
+    local template_folder="$1"
+    
+    echo -e "${WHITE}📦 Using curl fallback method...${NC}"
+    
+    local base_url="https://raw.githubusercontent.com/celestialhq/obla-node-starter/main/sni-templates/$template_folder"
+    local common_files=("index.html" "favicon.ico" "favicon.svg" "site.webmanifest" "apple-touch-icon.png" "favicon-96x96.png")
+    local asset_files=("assets/style.css" "assets/script.js" "assets/main.js")
+    
+    local files_downloaded=0
+    
+    echo -e "${WHITE}📥 Downloading common files...${NC}"
+    
+    for file in "${common_files[@]}"; do
+        local url="$base_url/$file"
+        if curl -fsSL "$url" -o "$file" 2>/dev/null; then
+            echo -e "${GREEN}   ✅ $file${NC}"
+            ((files_downloaded++))
+        fi
+    done
+    
+    create_dir_safe "assets"
+    echo -e "${WHITE}📁 Downloading assets...${NC}"
+    
+    for file in "${asset_files[@]}"; do
+        local url="$base_url/$file"
+        local filename
+        filename=$(basename "$file")
+        if curl -fsSL "$url" -o "assets/$filename" 2>/dev/null; then
+            echo -e "${GREEN}   ✅ assets/$filename${NC}"
+            ((files_downloaded++))
+        fi
+    done
+    
+    if [ $files_downloaded -gt 0 ]; then
+        show_download_summary "$files_downloaded" "${TEMPLATE_NAMES[$1]:-Template}"
+        return 0
+    fi
+    
+    return 1
+}
+
+# Функция для установки правильных прав доступа
+setup_file_permissions() {
+    echo -e "${WHITE}🔒 Setting up file permissions...${NC}"
+    
+    # Устанавливаем права на файлы
+    chmod -R 644 "$HTML_DIR"/* 2>/dev/null || true
+    
+    # Устанавливаем права на директории
+    find "$HTML_DIR" -type d -exec chmod 755 {} \; 2>/dev/null || true
+    
+    # Устанавливаем владельца (если возможно)
+    chown -R www-data:www-data "$HTML_DIR" 2>/dev/null || true
+    
+    echo -e "${GREEN}✅ File permissions configured${NC}"
+}
+
+# Функция для показа итогов скачивания
+show_download_summary() {
+    local files_count="$1"
+    local template_name="$2"
+    
+    echo
+    echo -e "${WHITE}📊 Download Summary:${NC}"
+    echo -e "${GRAY}$(printf '─%.0s' $(seq 1 25))${NC}"
+    printf "   ${WHITE}%-20s${NC} ${GREEN}%d${NC}\n" "Files downloaded:" "$files_count"
+    printf "   ${WHITE}%-20s${NC} ${GRAY}%s${NC}\n" "Template:" "$template_name"
+    printf "   ${WHITE}%-20s${NC} ${GRAY}%s${NC}\n" "Location:" "$HTML_DIR"
+    
+    # Показать размер
+    local total_size=$(du -sh "$HTML_DIR" 2>/dev/null | cut -f1 || echo "Unknown")
+    printf "   ${WHITE}%-20s${NC} ${GRAY}%s${NC}\n" "Total size:" "$total_size"
+    
+    echo
+    echo -e "${GREEN}✅ Template downloaded successfully${NC}"
+}
+
+# Fallback функция для создания базового HTML если скачивание не удалось
+create_fallback_html() {
+    local template_name="$1"
+    
+    cat > "index.html" << EOF
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>$template_name</title>
+    <style>
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+        }
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+            min-height: 100vh;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            color: white;
+        }
+        .container {
+            text-align: center;
+            max-width: 600px;
+            padding: 2rem;
+        }
+        h1 {
+            font-size: 3rem;
+            margin-bottom: 1rem;
+            text-shadow: 2px 2px 4px rgba(0,0,0,0.3);
+        }
+        p {
+            font-size: 1.2rem;
+            opacity: 0.9;
+            margin-bottom: 2rem;
+        }
+        .status {
+            background: rgba(255,255,255,0.1);
+            padding: 1rem 2rem;
+            border-radius: 10px;
+            backdrop-filter: blur(10px);
+        }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <h1>🚀 Service Ready</h1>
+        <p>$template_name template is now active</p>
+        <div class="status">
+            <p>✅ System Online</p>
+        </div>
+    </div>
+</body>
+</html>
+EOF
+}
+
+# Create default HTML content for initial installation
+create_default_html() {
+    echo -e "${WHITE}🌐 Creating Default Website${NC}"
+    
+    cat > "$HTML_DIR/index.html" << 'EOF'
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Welcome</title>
+    <style>
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+            margin: 0;
+            padding: 40px;
+            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+            min-height: 100vh;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+        }
+        .container {
+            background: white;
+            padding: 40px;
+            border-radius: 10px;
+            box-shadow: 0 10px 30px rgba(0,0,0,0.3);
+            text-align: center;
+            max-width: 500px;
+        }
+        h1 {
+            color: #333;
+            margin-bottom: 20px;
+        }
+        p {
+            color: #666;
+            line-height: 1.6;
+            margin-bottom: 15px;
+        }
+        .status {
+            display: inline-block;
+            background: #4CAF50;
+            color: white;
+            padding: 5px 15px;
+            border-radius: 20px;
+            font-size: 14px;
+            margin-top: 20px;
+        }
+        .info {
+            background: #f8f9fa;
+            padding: 20px;
+            border-radius: 8px;
+            margin-top: 20px;
+            border-left: 4px solid #667eea;
+        }
+        .info h3 {
+            color: #333;
+            margin-bottom: 10px;
+        }
+        .command {
+            background: #2d3748;
+            color: #e2e8f0;
+            padding: 10px;
+            border-radius: 4px;
+            font-family: monospace;
+            margin: 10px 0;
+        }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <h1>🌐 Caddy</h1>
+        <p>Caddy server is running correctly and ready to serve your content.</p>
+        <div class="status">✅ Service Active</div>
+        <div class="info">
+            <h3>🎨 Ready for Templates</h3>
+            <p>Use the template manager to install website templates:</p>
+            <div class="command"> template</div>
+            
+        </div>
+    </div>
+</body>
+</html>
+EOF
+
+    # Create 404 page
+    cat > "$HTML_DIR/404.html" << 'EOF'
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>404 - Page Not Found</title>
+    <style>
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+            margin: 0;
+            padding: 40px;
+            background: #f5f5f5;
+            min-height: 100vh;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+        }
+        .container {
+            background: white;
+            padding: 40px;
+            border-radius: 10px;
+            box-shadow: 0 5px 15px rgba(0,0,0,0.1);
+            text-align: center;
+            max-width: 500px;
+        }
+        h1 {
+            color: #e74c3c;
+            font-size: 4rem;
+            margin-bottom: 20px;
+        }
+        h2 {
+            color: #333;
+            margin-bottom: 15px;
+        }
+        p {
+            color: #666;
+            line-height: 1.6;
+        }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <h1>404</h1>        <h2>Page Not Found</h2>
+        <p>The page you are looking for does not exist.</p>
+    </div>
+</body>
+</html>
+EOF
+    echo -e "${GREEN}✅ Default HTML content created${NC}"
+}
+
+# Function to show template options (dynamically generated from registry)
+show_template_options() {
+    echo -e "${WHITE}🎨 Website Template Options${NC}"
+    echo -e "${GRAY}$(printf '─%.0s' $(seq 1 35))${NC}"
+    echo
+    echo -e "${WHITE}Select template type:${NC}"
+    
+    # Dynamically list templates from registry
+    for i in $(seq 1 11); do
+        local name="${TEMPLATE_NAMES[$i]:-}"
+        if [ -n "$name" ]; then
+            printf "   ${WHITE}%-3s${NC} ${CYAN}%s${NC}\n" "$i)" "$name"
+        fi
+    done
+    
+    echo
+    echo -e "   ${WHITE}v)${NC} ${GRAY}📄 View Current Template${NC}"
+    echo -e "   ${WHITE}k)${NC} ${GRAY}📝 Keep Current Template${NC}"
+    echo -e "   ${WHITE}r)${NC} ${GRAY}🎲 Random Template${NC}"
+    echo
+    echo -e "   ${GRAY}0)${NC} ${GRAY}⬅️  Cancel${NC}"
+    echo
+}
+
+# Apply template with optional restart
+apply_template_and_restart() {
+    local template_id="$1"
+    local template_name="${TEMPLATE_NAMES[$template_id]:-Template}"
+    
+    echo
+    if download_template "$template_id"; then
+        log_success "$template_name downloaded successfully!"
+        echo
+        maybe_restart_webserver
+    else
+        log_error "Failed to download template: $template_name"
+    fi
+    read -p "Press Enter to continue..."
+}
+
+# Check if web server is running and offer restart
+maybe_restart_webserver() {
+    local running_services
+    running_services=$(cd "$APP_DIR" && docker compose ps -q 2>/dev/null | wc -l || echo "0")
+    
+    local server_name
+    if [ "$WEB_SERVER" = "nginx" ]; then
+        server_name="Nginx"
+    else
+        server_name="Caddy"
+    fi
+    
+    if [ "$running_services" -gt 0 ]; then
+        read -p "Restart $server_name to apply changes? [Y/n]: " -r restart_server
+        if [[ ! $restart_server =~ ^[Nn]$ ]]; then
+            echo -e "${YELLOW}🔄 Restarting $server_name...${NC}"
+            cd "$APP_DIR" && docker compose restart
+            log_success "$server_name restarted"
+        fi
+    fi
+}
+
+# Template management command
+template_command() {
+    check_running_as_root
+    
+    if ! docker --version >/dev/null 2>&1; then
+        log_error "Docker is not available"
+        return 1
+    fi
+
+    if [ ! -d "$APP_DIR" ]; then
+        log_error "Web server is not installed. Run '$APP_NAME install' first."
+        return 1
+    fi
+
+    # API stub installs serve JSON 401 only; templates would be ignored
+    if grep -qF "missing or invalid credentials" "$APP_DIR/Caddyfile" "$APP_DIR/conf.d/selfsteal.conf" 2>/dev/null; then
+        log_error "This installation runs in API stub mode; templates are not used."
+        echo -e "${GRAY}   Reinstall without --api-stub to serve a website template.${NC}"
+        return 1
+    fi
+
+    local server_name
+    if [ "$WEB_SERVER" = "nginx" ]; then
+        server_name="Nginx"
+    else
+        server_name="Caddy"
+    fi
+
+    local running_services
+    running_services=$(cd "$APP_DIR" && docker compose ps -q 2>/dev/null | wc -l || echo "0")
+    
+    if [ "$running_services" -gt 0 ]; then
+        log_warning "$server_name is currently running"
+        echo -e "${GRAY}   Template changes will be applied immediately${NC}"
+        echo
+        read -p "Continue with template download? [Y/n]: " -r continue_template
+        if [[ $continue_template =~ ^[Nn]$ ]]; then
+            return 0
+        fi
+    fi
+    
+    while true; do
+        clear
+        show_template_options
+        
+        read -p "Select template option [0-11, v, k, r]: " choice
+        
+        case "$choice" in
+            [1-9]|10|11)
+                # Check if template exists in registry
+                if [[ -n "${TEMPLATE_NAMES[$choice]:-}" ]]; then
+                    apply_template_and_restart "$choice"
+                else
+                    log_error "Invalid template number!"
+                    sleep 1
+                fi
+                ;;
+            v|V)
+                echo
+                show_current_template_info
+                read -p "Press Enter to continue..."
+                ;;
+            k|K)
+                echo -e "${GRAY}Current template preserved${NC}"
+                read -p "Press Enter to continue..."
+                ;;
+            r|R)
+                # Random template
+                local random_id=$((RANDOM % 11 + 1))
+                echo -e "${CYAN}🎲 Randomly selected: ${TEMPLATE_NAMES[$random_id]}${NC}"
+                apply_template_and_restart "$random_id"
+                ;;
+            0)
+                return 0
+                ;;
+            *)
+                log_error "Invalid option!"
+                sleep 1
+                ;;
+        esac
+    done
+}
+
+
+
+
+install_management_script() {
+    log_info "Installing Management Script"
+    
+    local script_path=""
+    local target_path="/usr/local/bin/$APP_NAME"
+    
+    # Проверим, не является ли источник тем же файлом, что и целевой
+    if [ -f "$0" ] && [ "$0" != "bash" ] && [ "$0" != "@" ]; then
+        local source_real_path
+        local target_real_path
+        source_real_path=$(realpath "$0" 2>/dev/null || readlink -f "$0" 2>/dev/null || echo "$0")
+        target_real_path=$(realpath "$target_path" 2>/dev/null || readlink -f "$target_path" 2>/dev/null || echo "$target_path")
+        
+        if [ "$source_real_path" = "$target_real_path" ]; then
+            log_success "Management script already installed: $target_path"
+            return 0
+        fi
+        
+        script_path="$0"
+    else
+        local temp_script="/tmp/selfsteal-install.sh"
+        if curl -fsSL "$UPDATE_URL" -o "$temp_script" 2>/dev/null; then
+            script_path="$temp_script"
+            echo -e "${GRAY}📥 Downloaded script from remote source${NC}"
+        else
+            log_warning "Could not install management script automatically"
+            echo -e "${GRAY}   You can download it manually from: $UPDATE_URL${NC}"
+            return 1
+        fi
+    fi
+    
+    if [ -f "$script_path" ]; then
+        if cp "$script_path" "$target_path" 2>/dev/null; then
+            chmod +x "$target_path"
+            log_success "Management script installed: $target_path"
+        else
+            log_warning "Management script installation skipped (already exists)"
+        fi
+        
+        if [ "$script_path" = "/tmp/selfsteal-install.sh" ]; then
+            rm -f "$script_path"
+        fi
+    else
+        log_error "Failed to install management script"
+        return 1
+    fi
+}
+# Service management functions
+up_command() {
+    check_running_as_root
+    
+    if [ ! -f "$APP_DIR/docker-compose.yml" ]; then
+        log_error "Web server is not installed. Run '$APP_NAME install' first."
+        return 1
+    fi
+    
+    local server_name
+    if [ "$WEB_SERVER" = "nginx" ]; then
+        server_name="Nginx"
+    else
+        server_name="Caddy"
+    fi
+    
+    log_info "Starting $server_name Services"
+    cd "$APP_DIR" || return 1
+
+    ensure_runtime_image || log_warning "Could not pre-fetch image; 'docker compose up' will attempt its own pull"
+    if docker compose up -d; then
+        log_success "$server_name services started successfully"
+    else
+        log_error "Failed to start $server_name services"
+        return 1
+    fi
+}
+
+down_command() {
+    check_running_as_root
+    
+    if [ ! -f "$APP_DIR/docker-compose.yml" ]; then
+        log_warning "Web server is not installed"
+        return 0
+    fi
+    
+    local server_name
+    if [ "$WEB_SERVER" = "nginx" ]; then
+        server_name="Nginx"
+    else
+        server_name="Caddy"
+    fi
+    
+    log_info "Stopping $server_name Services"
+    cd "$APP_DIR" || return 1
+    
+    if docker compose down; then
+        log_success "$server_name services stopped successfully"
+    else
+        log_error "Failed to stop $server_name services"
+        return 1
+    fi
+}
+
+restart_command() {
+    check_running_as_root
+    
+    local server_name
+    if [ "$WEB_SERVER" = "nginx" ]; then
+        server_name="Nginx"
+        read -p "Validate Nginx config before restart? [Y/n]: " -r validate_choice
+        if [[ ! $validate_choice =~ ^[Nn]$ ]]; then
+            local nginx_validate_rc=0
+            validate_nginx_config || nginx_validate_rc=$?
+            if [ "$nginx_validate_rc" -eq 1 ]; then
+                return 1
+            elif [ "$nginx_validate_rc" -eq 2 ]; then
+                log_warning "Validation skipped (could not pull nginx:${NGINX_VERSION}); restarting anyway"
+            fi
+        fi
+    else
+        server_name="Caddy"
+        read -p "Validate Caddyfile before restart? [Y/n]: " -r validate_choice
+        if [[ ! $validate_choice =~ ^[Nn]$ ]]; then
+            local caddy_validate_rc=0
+            validate_caddyfile || caddy_validate_rc=$?
+            if [ "$caddy_validate_rc" -eq 1 ]; then
+                return 1
+            elif [ "$caddy_validate_rc" -eq 2 ]; then
+                log_warning "Validation skipped (could not pull caddy:${CADDY_VERSION}); restarting anyway"
+            fi
+        fi
+    fi
+
+    log_info "Restarting $server_name Services"
+    down_command
+    sleep 2
+    up_command
+}
+
+status_command() {
+    if [ ! -d "$APP_DIR" ]; then
+        log_error "$WEB_SERVER not installed"
+        return 1
+    fi
+
+    local server_name
+    if [ "$WEB_SERVER" = "nginx" ]; then
+        server_name="Nginx"
+    else
+        server_name="Caddy"
+    fi
+
+    echo -e "${WHITE}📊 $server_name Service Status${NC}"
+    echo -e "${GRAY}$(printf '─%.0s' $(seq 1 30))${NC}"
+    echo
+
+    cd "$APP_DIR" || return 1
+    
+    # Получаем статус контейнера
+    local container_status
+    local running_count
+    local total_count
+    local actual_status
+    
+    container_status=$(docker compose ps --format "table {{.Name}}\t{{.State}}\t{{.Status}}" 2>/dev/null)
+    running_count=$(docker compose ps -q --status running 2>/dev/null | wc -l)
+    total_count=$(docker compose ps -q 2>/dev/null | wc -l)
+    actual_status=$(docker compose ps --format "{{.State}}" 2>/dev/null | head -1)
+    
+    case "$actual_status" in
+        "running")
+            log_success "Status: Running"
+            echo -e "${GREEN}✅ All services are running ($running_count/$total_count)${NC}"
+            ;;
+        "restarting")
+            log_warning "Status: Restarting (Error)"
+            log_error "Service is failing and restarting ($running_count/$total_count)"
+            echo -e "${YELLOW}🔧 Action needed: Check logs for errors${NC}"
+            ;;
+        "")
+            log_error "Status: Not running"
+            echo -e "${RED}❌ No services found${NC}"
+            ;;
+        *)
+            log_error "Status: $actual_status"
+            echo -e "${RED}❌ Services not running ($running_count/$total_count)${NC}"
+            ;;
+    esac
+
+    echo
+    echo -e "${WHITE}📋 Container Details:${NC}"
+    if [ -n "$container_status" ]; then
+        echo "$container_status"
+    else
+        echo -e "${GRAY}No containers found${NC}"
+    fi
+
+    # Показать рекомендации при проблемах
+    if [ "$actual_status" = "restarting" ]; then
+        echo
+        echo -e "${YELLOW}🔧 Troubleshooting:${NC}"
+        echo -e "${GRAY}   1. Check logs: $APP_NAME logs${NC}"
+        echo -e "${GRAY}   2. Validate config: $APP_NAME edit${NC}"
+        echo -e "${GRAY}   3. Restart services: $APP_NAME restart${NC}"
+    fi
+    
+    # Show configuration summary
+    echo
+    echo -e "${WHITE}⚙️  Configuration:${NC}"
+    
+    local domain=""
+    local port=""
+    local connection_mode=""
+    
+    if [ -f "$APP_DIR/.env" ]; then
+        domain=$(grep "SELF_STEAL_DOMAIN=" "$APP_DIR/.env" 2>/dev/null | cut -d'=' -f2 || true)
+        port=$(grep "SELF_STEAL_PORT=" "$APP_DIR/.env" 2>/dev/null | cut -d'=' -f2 || true)
+        connection_mode=$(grep "Connection Mode:" "$APP_DIR/.env" 2>/dev/null | cut -d':' -f2 | tr -d ' ' || true)
+    fi
+    
+    printf "   ${WHITE}%-15s${NC} ${GRAY}%s${NC}\n" "Web Server:" "$server_name"
+    printf "   ${WHITE}%-15s${NC} ${GRAY}%s${NC}\n" "Domain:" "${domain:-N/A}"
+    
+    # Show connection mode for Nginx
+    if [ "$WEB_SERVER" = "nginx" ]; then
+        if [ "$connection_mode" = "socket" ] || [ -z "$connection_mode" ]; then
+            printf "   ${WHITE}%-15s${NC} ${GRAY}%s${NC}\n" "Connection:" "Unix Socket"
+            printf "   ${WHITE}%-15s${NC} ${CYAN}%s${NC}\n" "Xray target:" "$SOCKET_PATH"
+        else
+            printf "   ${WHITE}%-15s${NC} ${GRAY}%s${NC}\n" "Connection:" "TCP Port"
+            printf "   ${WHITE}%-15s${NC} ${CYAN}%s${NC}\n" "Xray target:" "127.0.0.1:${port:-9443}"
+        fi
+    else
+        printf "   ${WHITE}%-15s${NC} ${GRAY}%s${NC}\n" "HTTPS Port:" "${port:-9443}"
+    fi
+    printf "   ${WHITE}%-15s${NC} ${GRAY}%s${NC}\n" "HTML Path:" "$HTML_DIR"
+    printf "   ${WHITE}%-15s${NC} ${GRAY}%s${NC}\n" "Script Version:" "v$SCRIPT_VERSION"
+    
+    # Certificate the server actually serves (Caddy keeps its ACME cert in the data volume)
+    if [ -n "$domain" ] || [ -f "$APP_DIR/ssl/fullchain.crt" ]; then
+        echo
+        show_domain_certificate_info "$domain"
+    fi
+}
+
+logs_command() {
+    if [ ! -f "$APP_DIR/docker-compose.yml" ]; then
+        log_error "$WEB_SERVER is not installed"
+        return 1
+    fi
+    
+    local server_name
+    if [ "$WEB_SERVER" = "nginx" ]; then
+        server_name="Nginx"
+    else
+        server_name="Caddy"
+    fi
+    
+    echo -e "${WHITE}📝 $server_name Logs${NC}"
+    echo -e "${GRAY}Press Ctrl+C to exit${NC}"
+    echo
+    
+    cd "$APP_DIR" || return 1
+    docker compose logs -f
+}
+
+
+# Clean logs function
+# Renew SSL certificate command
+renew_ssl_command() {
+    check_running_as_root
+    
+    if [ ! -d "$APP_DIR" ]; then
+        log_error "$WEB_SERVER is not installed"
+        return 1
+    fi
+    
+    # Caddy manages certificates itself; "renew" here means force a re-issue.
+    # Use an OR-list so a non-zero return propagates cleanly instead of tripping
+    # `set -e` and tearing down the caller (e.g. the interactive menu loop).
+    if [ "$WEB_SERVER" != "nginx" ]; then
+        local caddy_rc=0
+        reissue_caddy_cert || caddy_rc=$?
+        return $caddy_rc
+    fi
+    
+    echo -e "${WHITE}🔐 SSL Certificate Renewal${NC}"
+    echo -e "${GRAY}$(printf '─%.0s' $(seq 1 35))${NC}"
+    echo
+
+    # Domain from config: drives the hostname check and issuance below (validated: it is
+    # used in file paths). The remembered settings give the real remnanode container name.
+    local domain
+    domain=$(read_install_domain) || return 1
+    apply_previous_install_settings "$APP_DIR/.env" keep-ca
+
+    # Show current certificate info
+    if [ -f "$APP_DIR/ssl/fullchain.crt" ]; then
+        show_ssl_certificate_info "$APP_DIR/ssl/fullchain.crt" "$domain"
+        echo
+    fi
+
+    # Manual certificates are not ours to renew
+    if ! installed_acme_managed; then
+        log_warning "This installation uses a manual SSL certificate (--ssl-cert/--ssl-key)."
+        echo -e "${GRAY}   Replace the files in $APP_DIR/ssl/ and run: ${CYAN}$APP_NAME restart${NC}"
+        return 0
+    fi
+    
+    # Check if acme.sh is installed
+    if ! check_acme_installed; then
+        log_error "acme.sh is not installed"
+        echo -e "${GRAY}   Certificate was likely generated as self-signed${NC}"
+        echo
+        
+        # Offer to get a proper certificate
+        local get_cert=""
+        read -p "Would you like to obtain a Let's Encrypt certificate now? [Y/n]: " -r get_cert
+        if [[ ! $get_cert =~ ^[Nn]$ ]]; then
+            # Nginx serves the HTTP-01 challenge: make sure it is up (nothing is stopped)
+            log_info "Making sure Nginx is running (it serves the HTTP-01 challenge)..."
+            (cd "$APP_DIR" && docker compose up -d) || true
+
+            if issue_ssl_certificate "$domain" "$APP_DIR/ssl" "$(acme_install_reload_cmd)"; then
+                log_success "Certificate obtained successfully"
+                setup_ssl_auto_renewal || log_warning "Automatic renewal is NOT configured; run '$APP_NAME renew-ssl' again later"
+                echo
+                log_success "SSL certificate has been updated!"
+            else
+                log_error "Failed to obtain certificate"
+                return 1
+            fi
+        fi
+        return 0
+    fi
+
+    echo -e "${WHITE}Options:${NC}"
+    echo -e "   ${WHITE}1)${NC} ${GRAY}Check and renew if needed (automatic)${NC}"
+    echo -e "   ${WHITE}2)${NC} ${GRAY}Force renewal${NC}"
+    echo -e "   ${WHITE}3)${NC} ${GRAY}Cancel${NC}"
+    echo
+    
+    local renew_choice=""
+    read -p "Select option [1-3]: " -r renew_choice
+    
+    case "$renew_choice" in
+        1)
+            echo
+            log_info "Checking certificate renewal..."
+            
+            if renew_ssl_certificates; then
+                echo
+                log_success "Certificate renewal check completed"
+                echo -e "${GRAY}   acme.sh renews only certificates that are due; its reload hook reloads Nginx.${NC}"
+                
+                # Show updated status
+                echo
+                show_ssl_certificate_info "$APP_DIR/ssl/fullchain.crt" "$domain"
+            fi
+            ;;
+        2)
+            echo
+            log_warning "Forcing certificate renewal..."
+
+            if acme_force_renew "$domain"; then
+                echo
+                show_ssl_certificate_info "$APP_DIR/ssl/fullchain.crt" "$domain"
+            else
+                log_error "Forced renewal failed"
+                return 1
+            fi
+            ;;
+        *)
+            echo -e "${GRAY}Renewal cancelled${NC}"
+            ;;
+    esac
+}
+
+# ============================================
+# Caddy certificate force re-issue
+# ============================================
+
+# Resolve the actual Docker volume backing Caddy's /data (where ACME certs live).
+# Primary: read it straight off the container's mount table — exact, and it
+# survives `docker compose stop` (the container still exists, just stopped).
+# Fallback: try the compose-prefixed name (project = APP_DIR basename) and the
+# bare declared name.
+get_caddy_data_volume() {
+    local vol=""
+    vol=$(docker inspect -f '{{ range .Mounts }}{{ if eq .Destination "/data" }}{{ .Name }}{{ end }}{{ end }}' "$CONTAINER_NAME" 2>/dev/null || true)
+    if [ -n "$vol" ]; then
+        echo "$vol"
+        return 0
+    fi
+
+    local proj
+    proj=$(basename "$APP_DIR")
+    local cand
+    for cand in "${proj}_${VOLUME_PREFIX}_data" "${VOLUME_PREFIX}_data"; do
+        if docker volume inspect "$cand" >/dev/null 2>&1; then
+            echo "$cand"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Read the leaf certificate Caddy currently has stored for $domain (PEM -> stdout).
+# Empty output means "no managed certificate stored yet". The `*` is a CA dir
+# (e.g. acme-v02.api.letsencrypt.org-directory) and is globbed inside the container.
+read_caddy_stored_cert() {
+    local vol="$1"
+    local domain="$2"
+    docker run --rm -v "$vol:/data:ro" "caddy:${CADDY_VERSION}" \
+        sh -c "cat /data/caddy/certificates/*/${domain}/${domain}.crt 2>/dev/null" 2>/dev/null || true
+}
+
+# Run a throwaway shell command against Caddy's stopped data volume (read-write).
+# Returns the docker exit code; callers decide how to react.
+caddy_data_exec() {
+    local vol="$1"
+    local cmd="$2"
+    docker run --rm -v "$vol:/data" "caddy:${CADDY_VERSION}" sh -c "$cmd" >/dev/null 2>&1
+}
+
+# Force Caddy to discard its stored certificate and obtain a brand-new one.
+# This is the recovery path for a bad / self-signed / stuck certificate.
+reissue_caddy_cert() {
+    check_running_as_root
+
+    if [ ! -f "$APP_DIR/docker-compose.yml" ]; then
+        log_error "Caddy is not installed. Run '$APP_NAME install' first."
+        return 1
+    fi
+
+    echo -e "${WHITE}🔐 Force Re-issue Caddy SSL Certificate${NC}"
+    echo -e "${GRAY}$(printf '─%.0s' $(seq 1 40))${NC}"
+    echo
+
+    # External-cert installs: acme.sh owns the certificate, so force a renewal there
+    # (HTTP-01 through the webroot; its persisted reload command restarts Caddy and
+    # remnanode). Caddy keeps running: nothing is stopped.
+    if external_cert_installed; then
+        local ext_domain ext_rc=0
+        ext_domain=$(read_install_domain) || return 1
+        printf "   ${WHITE}%-13s${NC} ${GRAY}%s${NC}\n" "Domain:" "$ext_domain"
+        log_info "External certificate (acme.sh, shared with remnanode): forcing a renewal via acme.sh"
+        echo -e "${GRAY}   Let's Encrypt limits duplicate certificates to ~5 per domain per week.${NC}"
+        if [ "$FORCE_MODE" != true ]; then
+            local ext_confirm=""
+            if ! read -r -p "$(echo -e "${WHITE}Proceed with force renewal? [y/N]:${NC} ")" ext_confirm; then
+                ext_confirm=""
+            fi
+            if [[ ! $ext_confirm =~ ^[Yy]$ ]]; then
+                echo -e "${GRAY}Cancelled (run with -f to renew non-interactively).${NC}"
+                return 0
+            fi
+        fi
+        acme_force_renew "$ext_domain" || ext_rc=$?
+        return "$ext_rc"
+    fi
+
+    # Manual-SSL installs (--ssl-cert/--ssl-key) have no ACME cert to re-issue.
+    if caddy_uses_manual_ssl; then
+        log_warning "This installation uses a manual SSL certificate (--ssl-cert/--ssl-key)."
+        echo -e "${GRAY}   There is no ACME certificate to re-issue.${NC}"
+        echo -e "${GRAY}   To replace it, copy new files into $(caddy_ssl_host_dir)/ and run:${NC}"
+        echo -e "${CYAN}     $APP_NAME restart${NC}"
+        return 0
+    fi
+
+    # Domain from config
+    local domain
+    domain=$(read_install_domain) || return 1
+    printf "   ${WHITE}%-13s${NC} ${GRAY}%s${NC}\n" "Domain:" "$domain"
+
+    # The Caddy image is needed for the wipe + verify helper containers.
+    if ! ensure_image "caddy:${CADDY_VERSION}"; then
+        log_error "Caddy image caddy:${CADDY_VERSION} is not available; cannot continue."
+        return 1
+    fi
+
+    # Resolve the data volume BEFORE stopping (we read it off the container).
+    local data_vol
+    if ! data_vol=$(get_caddy_data_volume); then
+        log_error "Could not locate Caddy's data volume."
+        echo -e "${GRAY}   Try: docker volume ls | grep caddy${NC}"
+        return 1
+    fi
+    printf "   ${WHITE}%-13s${NC} ${GRAY}%s${NC}\n" "Data volume:" "$data_vol"
+    echo
+
+    # Rate-limit guardrail.
+    echo -e "${YELLOW}⚠️  This deletes the stored certificate and asks the CA for a fresh one.${NC}"
+    echo -e "${GRAY}   Let's Encrypt limits duplicate certificates to ~5 per domain per week.${NC}"
+    echo -e "${GRAY}   Use it to recover from a bad/self-signed cert — not on a schedule.${NC}"
+    echo
+    if [ "$FORCE_MODE" != true ]; then
+        # Tolerate EOF / non-TTY stdin (cron, `curl | bash`, redirected input):
+        # a failed read must not trip `set -e`; treat it as "no" and cancel cleanly.
+        local confirm=""
+        if ! read -r -p "$(echo -e "${WHITE}Proceed with force re-issue? [y/N]:${NC} ")" confirm; then
+            confirm=""
+        fi
+        if [[ ! $confirm =~ ^[Yy]$ ]]; then
+            echo -e "${GRAY}Cancelled (run with -f to re-issue non-interactively).${NC}"
+            return 0
+        fi
+        echo
+    fi
+
+    # 1) Stop Caddy so the volume is free. Keep the container (stop, not down) so
+    #    the volume mapping persists; fall back to down if stop is unavailable.
+    log_info "Stopping Caddy..."
+    cd "$APP_DIR" || return 1
+    docker compose stop >/dev/null 2>&1 || docker compose down >/dev/null 2>&1 || true
+
+    # 2) Record the current certificate's serial so we can tell a genuinely new
+    #    cert from the old one later (a re-issue always gets a fresh serial).
+    local old_serial=""
+    local old_pem
+    old_pem=$(read_caddy_stored_cert "$data_vol" "$domain")
+    if [ -n "$old_pem" ]; then
+        old_serial=$(echo "$old_pem" | openssl x509 -serial -noout 2>/dev/null | sed 's/serial=//' || true)
+    fi
+
+    # 3) Back up the current certificate, then wipe certs + stale issuance locks.
+    #    The backup lets us roll back if issuance fails (rate limit, port 80 down)
+    #    so the site is never left without a usable certificate. The ACME account
+    #    (/data/caddy/acme) and local CA (/data/caddy/pki) are kept intact.
+    log_info "Removing stored certificate data..."
+    caddy_data_exec "$data_vol" 'rm -rf /data/caddy/certificates.bak; if [ -d /data/caddy/certificates ]; then cp -a /data/caddy/certificates /data/caddy/certificates.bak; fi' || true
+    if caddy_data_exec "$data_vol" 'rm -rf /data/caddy/certificates /data/caddy/locks'; then
+        log_success "Stored certificate cleared"
+    else
+        # If we can't actually clear the old cert, the re-issue cannot happen and
+        # we must not later mistake the surviving cert for a fresh one. Abort,
+        # drop the (still-intact) backup, and bring Caddy back up as it was.
+        log_error "Could not clear stored certificate data; aborting to avoid an inconsistent state."
+        caddy_data_exec "$data_vol" 'rm -rf /data/caddy/certificates.bak' || true
+        docker compose up -d >/dev/null 2>&1 || true
+        return 1
+    fi
+
+    # 4) Start Caddy — it obtains a fresh certificate on boot for named sites.
+    log_info "Starting Caddy..."
+    if ! docker compose up -d >/dev/null 2>&1; then
+        log_error "Failed to start Caddy"
+        log_warning "Restoring previous certificate..."
+        docker compose stop >/dev/null 2>&1 || docker compose down >/dev/null 2>&1 || true
+        caddy_data_exec "$data_vol" 'rm -rf /data/caddy/certificates; if [ -d /data/caddy/certificates.bak ]; then mv /data/caddy/certificates.bak /data/caddy/certificates; fi' || true
+        docker compose up -d >/dev/null 2>&1 || true
+        return 1
+    fi
+
+    # 5) Wait for a genuinely new certificate to land in storage. "New" means a
+    #    publicly-trusted issuer (not Caddy's local CA) AND a serial different
+    #    from the one we recorded before the wipe — so a stale leftover cert can
+    #    never be misreported as a fresh re-issue.
+    echo
+    log_info "Waiting for Caddy to obtain a new certificate (up to 90s)..."
+    local waited=0 step=3 pem="" issuer="" serial="" got=false
+    while [ "$waited" -lt 90 ]; do
+        sleep "$step"
+        waited=$((waited + step))
+        pem=$(read_caddy_stored_cert "$data_vol" "$domain")
+        if [ -n "$pem" ]; then
+            issuer=$(echo "$pem" | openssl x509 -issuer -noout 2>/dev/null | sed 's/issuer=//' || true)
+            serial=$(echo "$pem" | openssl x509 -serial -noout 2>/dev/null | sed 's/serial=//' || true)
+            if [ -n "$issuer" ] && ! echo "$issuer" | grep -qi "Caddy Local Authority" \
+               && [ -n "$serial" ] && [ "$serial" != "$old_serial" ]; then
+                got=true
+                break
+            fi
+        fi
+        printf "   ${GRAY}... still waiting (%ss)${NC}\r" "$waited"
+    done
+    echo
+
+    if [ "$got" = true ]; then
+        local start expiry
+        start=$(echo "$pem" | openssl x509 -startdate -noout 2>/dev/null | sed 's/notBefore=//' || true)
+        expiry=$(echo "$pem" | openssl x509 -enddate -noout 2>/dev/null | sed 's/notAfter=//' || true)
+        # Issuance succeeded — drop the rollback backup.
+        caddy_data_exec "$data_vol" 'rm -rf /data/caddy/certificates.bak' || true
+        log_success "New certificate issued"
+        printf "   ${WHITE}%-13s${NC} ${GRAY}%s${NC}\n" "Issuer:" "$issuer"
+        printf "   ${WHITE}%-13s${NC} ${GRAY}%s${NC}\n" "Valid From:" "$start"
+        printf "   ${WHITE}%-13s${NC} ${GRAY}%s${NC}\n" "Valid Until:" "$expiry"
+        echo
+        echo -e "${GREEN}✅ Done — Caddy is serving a fresh certificate.${NC}"
+        return 0
+    fi
+
+    # No publicly-trusted certificate within the window — roll back to the old one
+    # so the site keeps a working certificate instead of none.
+    log_warning "No publicly-trusted certificate yet."
+    if [ -n "$issuer" ]; then
+        echo -e "${GRAY}   Current issuer: $issuer${NC}"
+    fi
+    if caddy_data_exec "$data_vol" '[ -d /data/caddy/certificates.bak ]'; then
+        log_info "Restoring the previous certificate to avoid downtime..."
+        docker compose stop >/dev/null 2>&1 || docker compose down >/dev/null 2>&1 || true
+        caddy_data_exec "$data_vol" 'rm -rf /data/caddy/certificates; mv /data/caddy/certificates.bak /data/caddy/certificates' || true
+        docker compose up -d >/dev/null 2>&1 || true
+        log_success "Previous certificate restored — Caddy will keep retrying issuance in the background"
+    fi
+    echo -e "${GRAY}   Common causes of failed issuance:${NC}"
+    echo -e "${GRAY}     • Port 80 not reachable from the internet (HTTP-01 challenge)${NC}"
+    echo -e "${GRAY}     • DNS for $domain not pointing at this server${NC}"
+    echo -e "${GRAY}     • Hit the CA rate limit (wait, then retry)${NC}"
+    echo -e "${GRAY}   Watch progress: ${CYAN}$APP_NAME logs${NC}"
+    return 1
+}
+
+# Public entry point for the `reissue-cert` command: dispatch by web server.
+# OR-lists keep a non-zero return from tripping `set -e` mid-function so the
+# real exit code propagates to the caller.
+reissue_cert_command() {
+    local rc=0
+    if [ "$WEB_SERVER" = "nginx" ]; then
+        # Nginx uses acme.sh; renew_ssl_command already exposes a force path.
+        renew_ssl_command || rc=$?
+    else
+        reissue_caddy_cert || rc=$?
+    fi
+    return $rc
+}
+
+clean_logs_command() {
+    check_running_as_root
+    
+    if [ ! -d "$APP_DIR" ]; then
+        log_error "$WEB_SERVER is not installed"
+        return 1
+    fi
+    
+    local server_name
+    if [ "$WEB_SERVER" = "nginx" ]; then
+        server_name="Nginx"
+    else
+        server_name="Caddy"
+    fi
+    
+    echo -e "${WHITE}🧹 Cleaning $server_name Logs${NC}"
+    echo -e "${GRAY}$(printf '─%.0s' $(seq 1 25))${NC}"
+    echo
+    
+    # Show current log sizes
+    echo -e "${WHITE}📊 Current log sizes:${NC}"
+    
+    # Docker logs
+    local docker_logs_size
+    docker_logs_size=$(docker logs "$CONTAINER_NAME" 2>&1 | wc -c 2>/dev/null || echo "0")
+    docker_logs_size=$((docker_logs_size / 1024))
+    echo -e "${GRAY}   Docker logs: ${WHITE}${docker_logs_size}KB${NC}"
+    
+    # Server access logs
+    local server_logs_path="$APP_DIR/logs"
+    if [ -d "$server_logs_path" ]; then
+        local server_logs_size
+        server_logs_size=$(du -sk "$server_logs_path" 2>/dev/null | cut -f1 || echo "0")
+        echo -e "${GRAY}   $server_name logs: ${WHITE}${server_logs_size}KB${NC}"
+    fi
+    
+    echo
+    read -p "Clean all logs? [y/N]: " -r clean_choice
+    
+    if [[ $clean_choice =~ ^[Yy]$ ]]; then
+        log_info "Cleaning logs..."
+        
+        # Clean Docker logs by recreating container
+        if docker ps -q -f "name=$CONTAINER_NAME" >/dev/null 2>&1; then
+            echo -e "${GRAY}   Stopping $server_name...${NC}"
+            cd "$APP_DIR" && docker compose stop
+            
+            echo -e "${GRAY}   Removing container to clear logs...${NC}"
+            docker rm "$CONTAINER_NAME" 2>/dev/null || true
+            
+            echo -e "${GRAY}   Starting $server_name...${NC}"
+            cd "$APP_DIR" && docker compose up -d
+        fi
+        
+        # Clean server internal logs
+        if [ -d "$server_logs_path" ]; then
+            echo -e "${GRAY}   Cleaning $server_name access logs...${NC}"
+            rm -rf "${server_logs_path:?}"/* 2>/dev/null || true
+        fi
+        
+        log_success "Logs cleaned successfully"
+    else
+        echo -e "${GRAY}Log cleanup cancelled${NC}"
+    fi
+}
+
+# Show log sizes function
+logs_size_command() {
+    check_running_as_root
+    
+    if [ ! -d "$APP_DIR" ]; then
+        log_error "$WEB_SERVER is not installed"
+        return 1
+    fi
+    
+    local server_name
+    if [ "$WEB_SERVER" = "nginx" ]; then
+        server_name="Nginx"
+    else
+        server_name="Caddy"
+    fi
+    
+    echo -e "${WHITE}📊 $server_name Log Sizes${NC}"
+    echo -e "${GRAY}$(printf '─%.0s' $(seq 1 25))${NC}"
+    echo
+    
+    # Docker logs
+    local docker_logs_size
+    if docker ps -q -f "name=$CONTAINER_NAME" >/dev/null 2>&1; then
+        docker_logs_size=$(docker logs "$CONTAINER_NAME" 2>&1 | wc -c 2>/dev/null || echo "0")
+        docker_logs_size=$((docker_logs_size / 1024))
+        echo -e "${WHITE}📋 Docker logs:${NC} ${GRAY}${docker_logs_size}KB${NC}"
+    else
+        echo -e "${WHITE}📋 Docker logs:${NC} ${GRAY}Container not running${NC}"
+    fi
+    
+    # Logs directory
+    if [ -d "$APP_DIR/logs" ]; then
+        local logs_dir_size
+        logs_dir_size=$(du -sk "$APP_DIR/logs" 2>/dev/null | cut -f1 || echo "0")
+        echo -e "${WHITE}📁 Logs directory:${NC} ${GRAY}${logs_dir_size}KB${NC}"
+        
+        # List individual log files
+        local log_files
+        log_files=$(find "$APP_DIR/logs" -name "*.log*" -type f 2>/dev/null)
+        if [ -n "$log_files" ]; then
+            echo -e "${GRAY}   Log files:${NC}"
+            while IFS= read -r log_file; do
+                local file_size
+                file_size=$(du -k "$log_file" 2>/dev/null | cut -f1 || echo "0")
+                local file_name
+                file_name=$(basename "$log_file")
+                echo -e "${GRAY}   - $file_name: ${file_size}KB${NC}"
+            done <<< "$log_files"
+        fi
+    fi
+    
+    echo
+    echo -e "${GRAY}💡 Tip: Use '$APP_NAME clean-logs' to clean all logs${NC}"
+    echo
+}
+
+stop_services() {
+    if [ -f "$APP_DIR/docker-compose.yml" ]; then
+        cd "$APP_DIR" || return
+        docker compose down 2>/dev/null || true
+    fi
+}
+
+uninstall_command() {
+    check_running_as_root
+    
+    local server_name
+    if [ "$WEB_SERVER" = "nginx" ]; then
+        server_name="Nginx"
+    else
+        server_name="Caddy"
+    fi
+    
+    echo -e "${WHITE}🗑️  $server_name Uninstallation${NC}"
+    echo -e "${GRAY}$(printf '─%.0s' $(seq 1 30))${NC}"
+    echo
+    
+    if [ ! -d "$APP_DIR" ]; then
+        log_warning "$server_name is not installed"
+        return 0
+    fi
+    
+    log_warning "This will completely remove $server_name and all data!"
+    # The domain is used in acme.sh paths: an invalid one means no acme.sh cleanup
+    local had_external_cert=false uninstall_domain="" uninstall_acme=false
+    if [ -f "$APP_DIR/.env" ]; then
+        apply_previous_install_settings "$APP_DIR/.env" keep-ca
+        if installed_acme_managed; then
+            uninstall_acme=true
+            uninstall_domain=$(read_install_domain) || {
+                uninstall_domain=""
+                log_warning "The certificate will not be removed from acme.sh (domain unknown)"
+            }
+        fi
+    fi
+    if external_cert_installed; then
+        had_external_cert=true
+        uninstall_cert_warnings
+    fi
+    echo
+    read -p "Are you sure you want to continue? [y/N]: " -r confirm
+    
+    if [[ ! $confirm =~ ^[Yy]$ ]]; then
+        echo -e "${GRAY}Uninstallation cancelled${NC}"
+        return 0
+    fi
+    
+    echo
+    log_info "Stopping services..."
+    stop_services
+    
+    # Stop acme.sh from renewing this install's certificate (only a conf of this tool;
+    # acme.sh's shared cron job and other domains stay)
+    if [ "$uninstall_acme" = true ] && [ -n "$uninstall_domain" ] && check_acme_installed; then
+        local un_conf un_ecc
+        un_conf=$(acme_domain_conf "$uninstall_domain" 2>/dev/null) || un_conf=""
+        if [ -n "$un_conf" ] && acme_conf_is_ours "$un_conf" "$uninstall_domain"; then
+            un_ecc=$(acme_ecc_flag "$un_conf")
+            log_info "Removing $uninstall_domain from acme.sh renewals..."
+            # shellcheck disable=SC2086
+            "$ACME_HOME/acme.sh" --remove -d "$uninstall_domain" $un_ecc >/dev/null 2>&1 \
+                || log_warning "acme.sh could not remove $uninstall_domain; remove it by hand: $ACME_HOME/acme.sh --remove -d $uninstall_domain $un_ecc"
+        fi
+    fi
+
+    log_info "Removing files..."
+    rm -rf "${APP_DIR:?}"
+    
+    log_info "Removing management script..."
+    rm -f "/usr/local/bin/$APP_NAME"
+    
+    log_success "$server_name uninstalled successfully"
+    echo
+    echo -e "${GRAY}Note: HTML content in $HTML_DIR was preserved${NC}"
+    if [ "$had_external_cert" = true ]; then
+        echo -e "${GRAY}Note: shared certificate files under $SHARED_SSL_BASE were preserved${NC}"
+    fi
+}
+
+edit_command() {
+    check_running_as_root
+    
+    if [ ! -d "$APP_DIR" ]; then
+        log_error "$WEB_SERVER is not installed"
+        return 1
+    fi
+    
+    local server_name
+    if [ "$WEB_SERVER" = "nginx" ]; then
+        server_name="Nginx"
+    else
+        server_name="Caddy"
+    fi
+    
+    echo -e "${WHITE}📝 Edit $server_name Configuration Files${NC}"
+    echo -e "${GRAY}$(printf '─%.0s' $(seq 1 30))${NC}"
+    echo
+    
+    echo -e "${WHITE}Select file to edit:${NC}"
+    echo -e "   ${WHITE}1)${NC} ${GRAY}.env file (domain and port settings)${NC}"
+    if [ "$WEB_SERVER" = "nginx" ]; then
+        echo -e "   ${WHITE}2)${NC} ${GRAY}nginx.conf (main Nginx configuration)${NC}"
+        echo -e "   ${WHITE}3)${NC} ${GRAY}selfsteal.conf (site configuration)${NC}"
+        echo -e "   ${WHITE}4)${NC} ${GRAY}docker-compose.yml (Docker configuration)${NC}"
+    else
+        echo -e "   ${WHITE}2)${NC} ${GRAY}Caddyfile (Caddy configuration)${NC}"
+        echo -e "   ${WHITE}3)${NC} ${GRAY}docker-compose.yml (Docker configuration)${NC}"
+    fi
+    echo -e "   ${WHITE}0)${NC} ${GRAY}Cancel${NC}"
+    echo
+    
+    if [ "$WEB_SERVER" = "nginx" ]; then
+        read -p "Select option [0-4]: " choice
+        
+        case "$choice" in
+            1)
+                ${EDITOR:-nano} "$APP_DIR/.env"
+                log_warning "Restart $server_name to apply changes: $APP_NAME restart"
+                ;;
+            2)
+                ${EDITOR:-nano} "$APP_DIR/nginx.conf"
+                read -p "Validate Nginx config after editing? [Y/n]: " -r validate_choice
+                if [[ ! $validate_choice =~ ^[Nn]$ ]]; then
+                    validate_nginx_config || true
+                fi
+                log_warning "Restart $server_name to apply changes: $APP_NAME restart"
+                ;;
+            3)
+                ${EDITOR:-nano} "$APP_DIR/conf.d/selfsteal.conf"
+                read -p "Validate Nginx config after editing? [Y/n]: " -r validate_choice
+                if [[ ! $validate_choice =~ ^[Nn]$ ]]; then
+                    validate_nginx_config || true
+                fi
+                log_warning "Restart $server_name to apply changes: $APP_NAME restart"
+                ;;
+            4)
+                ${EDITOR:-nano} "$APP_DIR/docker-compose.yml"
+                log_warning "Restart $server_name to apply changes: $APP_NAME restart"
+                ;;
+            0)
+                echo -e "${GRAY}Cancelled${NC}"
+                ;;
+            *)
+                log_error "Invalid option"
+                ;;
+        esac
+    else
+        read -p "Select option [0-3]: " choice
+        
+        case "$choice" in
+            1)
+                ${EDITOR:-nano} "$APP_DIR/.env"
+                log_warning "Restart $server_name to apply changes: $APP_NAME restart"
+                ;;
+            2)
+                ${EDITOR:-nano} "$APP_DIR/Caddyfile"
+                read -p "Validate Caddyfile after editing? [Y/n]: " -r validate_choice
+                if [[ ! $validate_choice =~ ^[Nn]$ ]]; then
+                    validate_caddyfile || true
+                fi
+                log_warning "Restart $server_name to apply changes: $APP_NAME restart"
+                ;;
+            3)
+                ${EDITOR:-nano} "$APP_DIR/docker-compose.yml"
+                log_warning "Restart $server_name to apply changes: $APP_NAME restart"
+                ;;
+            0)
+                echo -e "${GRAY}Cancelled${NC}"
+                ;;
+            *)
+                log_error "Invalid option"
+                ;;
+        esac
+    fi
+}
+
+
+
+
+show_help() {
+    local server_name
+    if [ "$WEB_SERVER" = "nginx" ]; then
+        server_name="Nginx"
+    else
+        server_name="Caddy"
+    fi
+    
+    echo -e "${WHITE}$server_name for Reality Selfsteal Management Script v$SCRIPT_VERSION${NC}"
+    echo
+    echo -e "${WHITE}Usage:${NC}"
+    echo -e "  ${CYAN}$APP_NAME${NC} [${GRAY}command${NC}] [${GRAY}options${NC}]"
+    echo
+    echo -e "${WHITE}Server Options:${NC}"
+    printf "   ${CYAN}%-22s${NC} %s\n" "--nginx" "Use Nginx as web server"
+    echo -e "   ${GRAY}Without --caddy/--nginx, install asks which one to use${NC}"
+    printf "   ${CYAN}%-22s${NC} %s\n" "--caddy" "Use Caddy as web server (default without a TTY or with --force)"
+    echo
+    echo -e "${WHITE}Caddy Options:${NC}"
+    printf "   ${CYAN}%-22s${NC} %s\n" "--h3, --quic" "Enable HTTP/3 (QUIC) — OFF by default"
+    printf "   ${CYAN}%-22s${NC} %s\n" "--no-randomize" "Don't mutate templates on install"
+    echo
+    echo -e "${WHITE}Nginx Options:${NC}"
+    printf "   ${CYAN}%-22s${NC} %s\n" "--socket" "Use Unix socket (default)"
+    printf "   ${CYAN}%-22s${NC} %s\n" "--tcp" "Use TCP port instead of socket"
+    printf "   ${CYAN}%-22s${NC} %s\n" "--acme-port <port>" "Deprecated, ignored (certificates use HTTP-01 on port 80)"
+    echo
+    echo -e "${WHITE}Force Install Options:${NC}"
+    printf "   ${CYAN}%-22s${NC} %s\n" "--force, -f" "Skip DNS validation and prompts"
+    printf "   ${CYAN}%-22s${NC} %s\n" "--domain <domain>" "Domain for installation"
+    printf "   ${CYAN}%-22s${NC} %s\n" "--port <port>" "HTTPS port (default: 9443)"
+    printf "   ${CYAN}%-22s${NC} %s\n" "--template <1-11>" "Template number to install"
+    printf "   ${CYAN}%-22s${NC} %s\n" "--api-stub" "Serve a JSON 401 API stub instead of a website template"
+    printf "   ${CYAN}%-22s${NC} %s\n" "--trojan-fallback" "Add a plain-HTTP trojan fallback site on 127.0.0.1"
+    printf "   ${CYAN}%-22s${NC} %s\n" "--trojan-fallback-port" "Trojan fallback port (default 7077, implies --trojan-fallback)"
+    echo
+    echo -e "${WHITE}External Certificate (shared with remnanode/trojan):${NC}"
+    printf "   ${CYAN}%-22s${NC} %s\n" "--external-cert" "Share ONE acme.sh cert with remnanode (Caddy or Nginx)"
+    printf "   ${CYAN}%-22s${NC} %s\n" "--no-external-cert" "Do not share the cert (overrides a previous install)"
+    printf "   ${CYAN}%-22s${NC} %s\n" "--remnanode-container" "remnanode container to restart on renewal (default: remnanode)"
+    printf "   ${CYAN}%-22s${NC} %s\n" "--staging" "Use the Let's Encrypt staging CA (safe for testing)"
+    printf "   ${CYAN}%-22s${NC} %s\n" "--acme-server <ca>" "acme.sh CA (letsencrypt | letsencrypt_test | ...)"
+    printf "   ${CYAN}%-22s${NC} %s\n" "--no-trojan-fallback" "Do not add the trojan fallback site (overrides a previous install)"
+    echo
+    echo -e "${WHITE}Manual SSL Certificate:${NC}"
+    printf "   ${CYAN}%-22s${NC} %s\n" "--ssl-cert <path>" "Path to fullchain certificate"
+    printf "   ${CYAN}%-22s${NC} %s\n" "--ssl-key <path>" "Path to private key"
+    echo
+    echo -e "${WHITE}Commands:${NC}"
+    printf "   ${CYAN}%-12s${NC} %s\n" "install" "🚀 Install $server_name for Reality masking"
+    printf "   ${CYAN}%-12s${NC} %s\n" "up" "▶️  Start $server_name services"
+    printf "   ${CYAN}%-12s${NC} %s\n" "down" "⏹️  Stop $server_name services"
+    printf "   ${CYAN}%-12s${NC} %s\n" "restart" "🔄 Restart $server_name services"
+    printf "   ${CYAN}%-12s${NC} %s\n" "status" "📊 Show service status"
+    printf "   ${CYAN}%-12s${NC} %s\n" "logs" "📝 Show service logs"
+    printf "   ${CYAN}%-12s${NC} %s\n" "logs-size" "📊 Show log sizes"
+    printf "   ${CYAN}%-12s${NC} %s\n" "clean-logs" "🧹 Clean all logs"
+    printf "   ${CYAN}%-12s${NC} %s\n" "edit" "✏️  Edit configuration files"
+    printf "   ${CYAN}%-12s${NC} %s\n" "uninstall" "🗑️  Remove installation"
+    printf "   ${CYAN}%-12s${NC} %s\n" "template" "🎨 Manage website templates"
+    printf "   ${CYAN}%-12s${NC} %s\n" "renew-ssl" "🔐 Renew/re-issue SSL certificate"
+    printf "   ${CYAN}%-12s${NC} %s\n" "reissue-cert" "🔐 Force a fresh SSL certificate now (Caddy)"
+    printf "   ${CYAN}%-12s${NC} %s\n" "menu" "📋 Show interactive menu"
+    printf "   ${CYAN}%-12s${NC} %s\n" "update" "🔄 Check for script updates and report the NGINX version"
+    echo
+    echo -e "${WHITE}One-liner Install Examples:${NC}"
+    echo -e "  ${GRAY}# Interactive: asks Caddy or Nginx${NC}"
+    echo -e "  ${CYAN}$APP_NAME install${NC}"
+    echo
+    echo -e "  ${GRAY}# Nginx with auto ACME (interactive)${NC}"
+    echo -e "  ${CYAN}$APP_NAME --nginx install${NC}"
+    echo
+    echo -e "  ${GRAY}# Force install with domain (skip prompts)${NC}"
+    echo -e "  ${CYAN}$APP_NAME --nginx --force --domain reality.example.com install${NC}"
+    echo
+    echo -e "  ${GRAY}# Force install with custom port and template${NC}"
+    echo -e "  ${CYAN}$APP_NAME --nginx --force --domain reality.example.com --port 8443 --template 5 install${NC}"
+    echo
+    echo -e "  ${GRAY}# Caddy + shared acme.sh cert for trojan (test on staging first)${NC}"
+    echo -e "  ${CYAN}$APP_NAME --external-cert --staging --force --domain reality.example.com install${NC}"
+    echo
+    echo -e "  ${GRAY}# Install with manual wildcard certificate${NC}"
+    echo -e "  ${CYAN}$APP_NAME --nginx --force --domain reality.example.com \\\\${NC}"
+    echo -e "  ${CYAN}    --ssl-cert /path/to/fullchain.crt --ssl-key /path/to/private.key install${NC}"
+    echo
+    echo -e "${WHITE}Force a fresh Caddy certificate (one command):${NC}"
+    echo -e "  ${GRAY}# Interactive (asks to confirm — protects against CA rate limits)${NC}"
+    echo -e "  ${CYAN}$APP_NAME reissue-cert${NC}"
+    echo -e "  ${GRAY}# Non-interactive (skip the prompt)${NC}"
+    echo -e "  ${CYAN}$APP_NAME reissue-cert -f${NC}"
+    echo
+    echo -e "${WHITE}Xray Reality Configuration:${NC}"
+    echo -e "  ${GRAY}Socket mode (default):  \"target\": \"/dev/shm/nginx.sock\", \"xver\": 1${NC}"
+    echo -e "  ${GRAY}TCP mode:               \"target\": \"127.0.0.1:9443\", \"xver\": 1${NC}"
+    echo
+    echo -e "${WHITE}For more information, visit:${NC}"
+    echo -e "  ${BLUE}https://github.com/celestialhq/obla-node-starter${NC}"
+    echo
+    echo -e "${GRAY}obla-node-starter by celestialhq — based on remnawave-scripts by DigneZzZ (MIT)${NC}"
+}
+
+check_for_updates() {
+    echo -e "${WHITE}🔍 Checking for updates...${NC}"
+    
+    # Check if curl is available
+    if ! command -v curl >/dev/null 2>&1; then
+        echo -e "${YELLOW}⚠️  curl not available, cannot check for updates${NC}"
+        return 1
+    fi
+    
+    # Get latest version from GitHub script
+    echo -e "${WHITE}📝 Fetching latest script version...${NC}"
+    local remote_script_version
+    remote_script_version=$(curl -s "$UPDATE_URL" 2>/dev/null | grep "^SCRIPT_VERSION=" | cut -d'"' -f2)
+    
+    if [ -z "$remote_script_version" ]; then
+        echo -e "${YELLOW}⚠️  Unable to fetch latest version${NC}"
+        return 1
+    fi
+    
+    echo -e "${WHITE}📝 Current version: ${GRAY}v$SCRIPT_VERSION${NC}"
+    echo -e "${WHITE}📦 Latest version:  ${GRAY}v$remote_script_version${NC}"
+    echo
+    
+    # Compare versions
+    if [ "$SCRIPT_VERSION" = "$remote_script_version" ]; then
+        echo -e "${GREEN}✅ You are running the latest version${NC}"
+        return 0
+    else
+        echo -e "${YELLOW}🔄 A new version is available!${NC}"
+        echo
+        
+        # Try to get changelog/release info if available
+        echo -e "${WHITE}What's new in v$remote_script_version:${NC}"
+        echo -e "${GRAY}• Bug fixes and improvements${NC}"
+        echo -e "${GRAY}• Enhanced stability${NC}"
+        echo -e "${GRAY}• Updated features${NC}"
+        
+        echo
+        read -p "Would you like to update now? [Y/n]: " -r update_choice
+        
+        if [[ ! $update_choice =~ ^[Nn]$ ]]; then
+            update_script
+        else
+            echo -e "${GRAY}Update skipped${NC}"
+        fi
+    fi
+}
+
+# Update script function
+update_script() {
+    echo -e "${WHITE}🔄 Updating script...${NC}"
+    
+    # Create backup
+    local backup_file="/tmp/caddy-selfsteal-backup-$(date +%Y%m%d_%H%M%S).sh"
+    if cp "$0" "$backup_file" 2>/dev/null; then
+        echo -e "${GRAY}💾 Backup created: $backup_file${NC}"
+    fi
+    
+    # Download new version
+    local temp_file="/tmp/caddy-selfsteal-update-$$.sh"
+    
+    if curl -fsSL "$UPDATE_URL" -o "$temp_file" 2>/dev/null; then
+        # Verify downloaded file
+        if [ -s "$temp_file" ] && head -1 "$temp_file" | grep -q "#!/"; then
+            # Get new version from downloaded script
+            local new_version=$(grep "^SCRIPT_VERSION=" "$temp_file" | cut -d'"' -f2)
+            
+            # Check if running as root for system-wide update
+            if [ "$EUID" -eq 0 ]; then
+                # Update system installation
+                if [ -f "/usr/local/bin/$APP_NAME" ]; then
+                    cp "$temp_file" "/usr/local/bin/$APP_NAME"
+                    chmod +x "/usr/local/bin/$APP_NAME"
+                    echo -e "${GREEN}✅ System script updated successfully${NC}"
+                fi
+                
+                # Update current script if different location
+                if [ "$0" != "/usr/local/bin/$APP_NAME" ]; then
+                    cp "$temp_file" "$0"
+                    chmod +x "$0"
+                    echo -e "${GREEN}✅ Current script updated successfully${NC}"
+                fi
+            else
+                # User-level update
+                cp "$temp_file" "$0"
+                chmod +x "$0"
+                echo -e "${GREEN}✅ Script updated successfully${NC}"
+                echo -e "${YELLOW}💡 Run with sudo to update system-wide installation${NC}"
+            fi
+            
+            rm -f "$temp_file"
+
+            echo
+            echo -e "${WHITE}🎉 Update completed!${NC}"
+            echo -e "${WHITE}📝 Updated to version: ${GRAY}v$new_version${NC}"
+            echo -e "${GRAY}Please restart the script to use the new version${NC}"
+            echo
+            
+            read -p "Restart script now? [Y/n]: " -r restart_choice
+            if [[ ! $restart_choice =~ ^[Nn]$ ]]; then
+                echo -e "${GRAY}Restarting...${NC}"
+                exec "$0" "$@"
+            fi
+        else
+            echo -e "${RED}❌ Downloaded file appears to be corrupted${NC}"
+            rm -f "$temp_file"
+            return 1
+        fi
+    else
+        echo -e "${RED}❌ Failed to download update${NC}"
+        rm -f "$temp_file"
+        return 1
+    fi
+}
+
+# Auto-update check (silent)
+check_for_updates_silent() {
+    # Simple silent check for updates
+    if command -v curl >/dev/null 2>&1; then
+        local remote_script_version
+        remote_script_version=$(timeout 5 curl -s "$UPDATE_URL" 2>/dev/null | grep "^SCRIPT_VERSION=" | cut -d'"' -f2 2>/dev/null)
+        
+        if [ -n "$remote_script_version" ] && [ "$SCRIPT_VERSION" != "$remote_script_version" ]; then
+            echo -e "${YELLOW}💡 Update available: v$remote_script_version (current: v$SCRIPT_VERSION)${NC}"
+            echo -e "${GRAY}   Run '$APP_NAME update' to update${NC}"
+            echo
+        fi
+    fi 2>/dev/null || true  # Suppress any errors completely
+}
+
+# Manual update command
+update_command() {
+    check_running_as_root
+    report_nginx_version
+    check_for_updates
+}
+
+# Guide and instructions command
+guide_command() {
+    clear
+    echo -e "${WHITE}📖 Selfsteal Setup Guide${NC}"
+    echo -e "${GRAY}$(printf '─%.0s' $(seq 1 50))${NC}"
+    echo
+
+    # Get current configuration
+    local domain=""
+    local port=""
+    local connection_mode=""
+    local xray_target=""
+    
+    if [ -f "$APP_DIR/.env" ]; then
+        domain=$(grep "SELF_STEAL_DOMAIN=" "$APP_DIR/.env" 2>/dev/null | cut -d'=' -f2 || true)
+        port=$(grep "SELF_STEAL_PORT=" "$APP_DIR/.env" 2>/dev/null | cut -d'=' -f2 || true)
+        connection_mode=$(grep "Connection Mode:" "$APP_DIR/.env" 2>/dev/null | cut -d':' -f2 | tr -d ' ' || true)
+    fi
+    
+    # Determine xray_target based on web server and connection mode
+    local xver_value=0
+    if [ "$WEB_SERVER" = "nginx" ]; then
+        xver_value=1
+        if [ "$connection_mode" = "socket" ] || [ -z "$connection_mode" ]; then
+            xray_target="$SOCKET_PATH"
+        else
+            xray_target="127.0.0.1:${port:-9443}"
+        fi
+    else
+        xver_value=0
+        xray_target="127.0.0.1:${port:-9443}"
+    fi
+
+    local server_name
+    if [ "$WEB_SERVER" = "nginx" ]; then
+        server_name="Nginx"
+    else
+        server_name="Caddy"
+    fi
+
+    echo -e "${BLUE}🎯 What is Selfsteal?${NC}"
+    echo -e "${GRAY}Selfsteal is a $server_name-based front-end for Xray Reality protocol that provides:"
+    echo -e "${GRAY}• Traffic masking with legitimate-looking websites"
+    echo -e "${GRAY}• SSL/TLS termination and certificate management"
+    echo -e "${GRAY}• Multiple website templates for better camouflage"
+    echo -e "${GRAY}• Easy integration with Xray Reality servers${NC}"
+    echo
+
+    echo -e "${BLUE}🔧 How it works:${NC}"
+    if [ "$WEB_SERVER" = "nginx" ]; then
+        if [ "$connection_mode" != "tcp" ]; then
+            echo -e "${GRAY}1. Nginx listens on Unix Socket ($SOCKET_PATH)"
+        else
+            echo -e "${GRAY}1. Nginx runs on internal port (127.0.0.1:${port:-9443})"
+        fi
+        echo -e "${GRAY}2. Xray Reality forwards traffic via proxy_protocol (xver: 1)"
+    else
+        echo -e "${GRAY}1. $server_name runs on internal port (127.0.0.1:${port:-9443})"
+        echo -e "${GRAY}2. Xray Reality forwards traffic directly (xver: 0)"
+    fi
+    echo -e "${GRAY}3. Regular users see a normal website"
+    echo -e "${GRAY}4. VPN clients connect through Reality protocol${NC}"
+    echo
+
+    if [ -n "$domain" ]; then
+        echo -e "${GREEN}✅ Your Current Configuration:${NC}"
+        echo -e "${WHITE}   Web Server:${NC} ${CYAN}$server_name${NC}"
+        echo -e "${WHITE}   Domain:${NC} ${CYAN}$domain${NC}"
+        if [ "$WEB_SERVER" = "nginx" ] && [ "$connection_mode" != "tcp" ]; then
+            echo -e "${WHITE}   Connection:${NC} ${CYAN}Unix Socket${NC}"
+            echo -e "${WHITE}   Xray target:${NC} ${CYAN}$SOCKET_PATH${NC}"
+        else
+            echo -e "${WHITE}   Connection:${NC} ${CYAN}TCP Port${NC}"
+            echo -e "${WHITE}   Xray target:${NC} ${CYAN}127.0.0.1:$port${NC}"
+        fi
+        echo
+    else
+        echo -e "${YELLOW}⚠️  Selfsteal not configured yet. Run installation first!${NC}"
+        echo
+    fi
+
+    echo -e "${BLUE}📋 Xray Reality Configuration Example:${NC}"
+    echo -e "${GRAY}Copy this template and customize it for your Xray server:${NC}"
+    echo
+
+    # Try to get X25519 private key from remnanode container
+    local private_key=""
+    local key_generated=false
+    
+    # Try docker exec if remnanode is running
+    if docker ps -q -f "name=remnanode" 2>/dev/null | grep -q .; then
+        local xray_output
+        xray_output=$(docker exec remnanode xray x25519 2>/dev/null) || true
+        if [ -n "$xray_output" ]; then
+            private_key=$(echo "$xray_output" | grep "PrivateKey:" | awk '{print $2}' || true)
+            if [ -n "$private_key" ]; then
+                key_generated=true
+            fi
+        fi
+    fi
+    
+    # Use placeholder if remnanode not available
+    if [ "$key_generated" = false ]; then
+        private_key="YOUR_PRIVATE_KEY_HERE"
+        echo -e "${YELLOW}💡 Remnanode not running. Generate keys with:${NC}"
+        echo -e "${GRAY}   docker exec remnanode xray x25519${NC}"
+        echo
+    fi
+
+    echo -e "${WHITE}{
+    \"inbounds\": [
+        {
+            \"tag\": \"VLESS_REALITY_SELFSTEAL\",
+            \"port\": 443,
+            \"protocol\": \"vless\",
+            \"settings\": {
+                \"clients\": [],
+                \"decryption\": \"none\"
+            },
+            \"sniffing\": {
+                \"enabled\": true,
+                \"destOverride\": [\"http\", \"tls\", \"quic\"]
+            },
+            \"streamSettings\": {
+                \"network\": \"raw\",
+                \"security\": \"reality\",
+                \"realitySettings\": {
+                    \"show\": false,
+                    \"xver\": $xver_value,
+                    \"target\": \"${xray_target}\",
+                    \"spiderX\": \"/\",
+                    \"shortIds\": [\"\"],
+                    \"privateKey\": \"$private_key\",
+                    \"serverNames\": [\"${domain:-reality.example.com}\"]
+                }
+            }
+        }
+    ]
+}${NC}"
+
+    echo
+    echo -e "${YELLOW}🔑 Replace the following values:${NC}"
+    echo -e "${GRAY}• ${WHITE}clients[]${GRAY} - Add your client configurations with UUIDs${NC}"
+    echo -e "${GRAY}• ${WHITE}shortIds${GRAY} - Add your Reality short IDs${NC}"
+    if [ "$key_generated" = false ]; then
+        echo -e "${GRAY}• ${WHITE}privateKey${GRAY} - Generate with: ${WHITE}docker exec remnanode xray x25519${NC}"
+    fi
+    if [ -z "$domain" ]; then
+        echo -e "${GRAY}• ${WHITE}serverNames${GRAY} - Your actual domain${NC}"
+    fi
+    echo
+    
+    echo -e "${CYAN}📌 Important parameters:${NC}"
+    if [ "$WEB_SERVER" = "nginx" ]; then
+        echo -e "${WHITE}   xver: 1${NC} - proxy_protocol version (Nginx requires xver: 1)"
+    else
+        echo -e "${WHITE}   xver: 0${NC} - no proxy_protocol (Caddy requires xver: 0)"
+    fi
+    echo -e "${WHITE}   target: ${xray_target}${NC}"
+    echo
+
+    if [ "$key_generated" = false ]; then
+        echo -e "${BLUE}🔐 Generate Reality Keys${NC}"
+        echo -e "${GRAY}Run: ${WHITE}docker exec remnanode xray x25519${NC}"
+        echo -e "${GRAY}Use ${WHITE}PrivateKey${GRAY} in server config, ${WHITE}Password${GRAY} (public key) in client config${NC}"
+        echo
+    fi
+
+    echo -e "${BLUE}📱 Client Configuration Tips:${NC}"
+    echo -e "${GRAY}For client apps (v2rayN, v2rayNG, etc.):${NC}"
+    echo -e "${WHITE}• Protocol:${NC} VLESS"
+    echo -e "${WHITE}• Security:${NC} Reality"
+    echo -e "${WHITE}• Server:${NC} ${domain:-your-domain.com}"
+    echo -e "${WHITE}• Port:${NC} 443"
+    echo -e "${WHITE}• Flow:${NC} xtls-rprx-vision"
+    echo -e "${WHITE}• SNI:${NC} ${domain:-your-domain.com}"
+    echo
+
+    echo -e "${BLUE}🔍 Testing Your Setup:${NC}"
+    echo -e "${GRAY}1. Check if $server_name is running:${NC}"
+    echo -e "${CYAN}   selfsteal status${NC}"
+    echo
+    echo -e "${GRAY}2. Verify website loads in browser:${NC}"
+    echo -e "${CYAN}   https://${domain:-your-domain.com}${NC}"
+    echo
+    echo -e "${GRAY}3. Test Xray Reality connection:${NC}"
+    echo -e "${CYAN}   Use your VPN client with the configuration above${NC}"
+    echo
+
+    echo -e "${BLUE}🛠️  Troubleshooting:${NC}"
+    echo -e "${GRAY}• ${WHITE}Connection refused:${GRAY} Check if $server_name is running (selfsteal status)${NC}"
+    echo -e "${GRAY}• ${WHITE}SSL certificate errors:${GRAY} Verify DNS points to your server${NC}"
+    if [ "$WEB_SERVER" = "nginx" ] && [ "$connection_mode" != "tcp" ]; then
+        echo -e "${GRAY}• ${WHITE}Reality not working:${GRAY} Check socket exists: ls -la $SOCKET_PATH${NC}"
+    else
+        echo -e "${GRAY}• ${WHITE}Reality not working:${GRAY} Check port ${port:-9443} is listening${NC}"
+    fi
+    echo -e "${GRAY}• ${WHITE}Website not loading:${GRAY} Try changing templates (selfsteal template)${NC}"
+    echo
+
+    echo -e "${GREEN}💡 Pro Tips:${NC}"
+    echo -e "${GRAY}• Use different website templates to avoid detection${NC}"
+    echo -e "${GRAY}• Keep your domain's DNS properly configured${NC}"
+    echo -e "${GRAY}• Monitor logs regularly for any issues${NC}"
+    echo -e "${GRAY}• Update both web server and Xray regularly${NC}"
+    echo
+
+
+    echo -e "${YELLOW}📚 Additional Resources:${NC}"
+    echo -e "${GRAY}• Xray Documentation: ${CYAN}https://xtls.github.io/${NC}"
+    echo -e "${GRAY}• Reality Protocol Guide: ${CYAN}https://github.com/XTLS/REALITY${NC}"
+    echo
+}
+
+main_menu() {
+    # Auto-check for updates on first run
+    check_for_updates_silent
+    
+    local server_name
+
+    while true; do
+        # Re-evaluated each pass: install from the menu may switch WEB_SERVER.
+        if [ "$WEB_SERVER" = "nginx" ]; then
+            server_name="Nginx"
+        else
+            server_name="Caddy"
+        fi
+        # Fresh host, no flag: the installer will ask, so name both.
+        if [ "$WEB_SERVER_EXPLICIT" != true ] && [ ! -f "$APP_DIR/docker-compose.yml" ]; then
+            server_name="Caddy / Nginx"
+        fi
+
+        clear
+        echo -e "${WHITE}🔗 $server_name for Reality Selfsteal${NC}"
+        echo -e "${GRAY}Management System v$SCRIPT_VERSION${NC}"
+        echo -e "${CYAN}Project: celestialhq/obla-node-starter${NC}"
+        echo -e "${GRAY}$(printf '─%.0s' $(seq 1 40))${NC}"
+        echo
+
+
+        local menu_status="Not installed"
+        local status_color="$GRAY"
+        local domain=""
+        local port=""
+        
+        if [ -d "$APP_DIR" ]; then
+            if [ -f "$APP_DIR/.env" ]; then
+                domain=$(grep "SELF_STEAL_DOMAIN=" "$APP_DIR/.env" 2>/dev/null | cut -d'=' -f2)
+                port=$(grep "SELF_STEAL_PORT=" "$APP_DIR/.env" 2>/dev/null | cut -d'=' -f2)
+            fi
+            
+            cd "$APP_DIR"
+            local container_state=$(docker compose ps --format "{{.State}}" 2>/dev/null | head -1)
+            
+            case "$container_state" in
+                "running")
+                    menu_status="Running"
+                    status_color="$GREEN"
+                    ;;
+                "restarting")
+                    menu_status="Error (Restarting)"
+                    status_color="$YELLOW"
+                    ;;
+                "exited"|"stopped")
+                    menu_status="Stopped"
+                    status_color="$RED"
+                    ;;
+                "paused")
+                    menu_status="Paused"
+                    status_color="$YELLOW"
+                    ;;
+                *)
+                    if [ -f "$APP_DIR/docker-compose.yml" ]; then
+                        menu_status="Not running"
+                        status_color="$RED"
+                    else
+                        menu_status="Not installed"
+                        status_color="$GRAY"
+                    fi
+                    ;;
+            esac
+        fi
+        
+        case "$menu_status" in
+            "Running")
+                echo -e "${status_color}✅ Status: $menu_status${NC}"
+                ;;
+            "Error (Restarting)")
+                echo -e "${status_color}⚠️  Status: $menu_status${NC}"
+                ;;
+            "Stopped"|"Not running")
+                echo -e "${status_color}❌ Status: $menu_status${NC}"
+                ;;
+            "Paused")
+                echo -e "${status_color}⏸️  Status: $menu_status${NC}"
+                ;;
+            *)
+                echo -e "${status_color}📦 Status: $menu_status${NC}"
+                ;;
+        esac
+        
+        printf "   ${WHITE}%-10s${NC} ${GRAY}%s${NC}\n" "Server:" "$server_name"
+        report_nginx_version
+        if [ -n "$domain" ]; then
+            printf "   ${WHITE}%-10s${NC} ${GRAY}%s${NC}\n" "Domain:" "$domain"
+        fi
+        if [ -n "$port" ]; then
+            printf "   ${WHITE}%-10s${NC} ${GRAY}%s${NC}\n" "Port:" "$port"
+        fi
+        # Certificate for the configured domain: issued? for this host? trusted? expiring?
+        local ssl_ok=true
+        if [ -n "$domain" ] && [ "$menu_status" != "Not installed" ]; then
+            print_menu_ssl_line "$domain" || ssl_ok=false
+        fi
+
+        if [ "$menu_status" = "Error (Restarting)" ]; then
+            echo
+            echo -e "${YELLOW}⚠️  Service is experiencing issues!${NC}"
+            echo -e "${GRAY}   Recommended: Check logs (option 7) or restart services (option 4)${NC}"
+        fi
+        
+        echo
+        echo -e "${WHITE}📋 Available Operations:${NC}"
+        echo
+
+        echo -e "${WHITE}🔧 Service Management:${NC}"
+        echo -e "   ${WHITE}1)${NC} 🚀 Install $server_name"
+        echo -e "   ${WHITE}2)${NC} ▶️  Start services"
+        echo -e "   ${WHITE}3)${NC} ⏹️  Stop services"
+        echo -e "   ${WHITE}4)${NC} 🔄 Restart services"
+        echo -e "   ${WHITE}5)${NC} 📊 Service status"
+        echo
+
+        echo -e "${WHITE}🎨 Website Management:${NC}"
+        echo -e "   ${WHITE}6)${NC} 🎨 Website templates"
+        echo -e "   ${WHITE}7)${NC} 📖 Setup guide & examples"
+        echo
+
+        echo -e "${WHITE}📝 Logs & Monitoring:${NC}"
+        echo -e "   ${WHITE}8)${NC} 📝 View logs"
+        echo -e "   ${WHITE}9)${NC} 📊 Log sizes"
+        echo -e "   ${WHITE}10)${NC} 🧹 Clean logs"
+        echo -e "   ${WHITE}11)${NC} ✏️  Edit configuration"
+        
+        # SSL: Nginx renews via acme.sh; Caddy force re-issues its managed cert
+        if [ "$WEB_SERVER" = "nginx" ]; then
+            echo -e "   ${WHITE}12)${NC} 🔐 Renew SSL certificate"
+        else
+            echo -e "   ${WHITE}12)${NC} 🔐 Force re-issue SSL certificate"
+        fi
+        echo
+
+        echo -e "${WHITE}🗑️  Maintenance:${NC}"
+        echo -e "   ${WHITE}13)${NC} 🗑️  Uninstall $server_name"
+        echo -e "   ${WHITE}14)${NC} 🔄 Check for updates"
+        echo
+        echo -e "   ${GRAY}0)${NC} ⬅️  Exit"
+        echo
+        case "$menu_status" in
+            "Not installed")
+                echo -e "${BLUE}💡 Tip: Start with option 1 to install $server_name${NC}"
+                ;;
+            "Stopped"|"Not running")
+                echo -e "${BLUE}💡 Tip: Use option 2 to start services${NC}"
+                ;;
+            "Error (Restarting)")
+                echo -e "${BLUE}💡 Tip: Check logs (8) to diagnose issues${NC}"
+                ;;
+            "Running")
+                if [ "$ssl_ok" = false ]; then
+                    echo -e "${BLUE}💡 Tip: Certificate needs attention — option 5 for details, option 12 to renew/re-issue${NC}"
+                else
+                    echo -e "${BLUE}💡 Tip: Use option 6 to customize website templates${NC}"
+                fi
+                ;;
+        esac
+
+        read -p "$(echo -e "${WHITE}Select option [0-14]:${NC} ")" choice
+
+        case "$choice" in
+            1) install_command; read -p "Press Enter to continue..." ;;
+            2) up_command; read -p "Press Enter to continue..." ;;
+            3) down_command; read -p "Press Enter to continue..." ;;
+            4) restart_command; read -p "Press Enter to continue..." ;;
+            5) status_command; read -p "Press Enter to continue..." ;;
+            6) template_command ;;
+            7) guide_command; read -p "Press Enter to continue..." ;;
+            8) logs_command; read -p "Press Enter to continue..." ;;
+            9) logs_size_command; read -p "Press Enter to continue..." ;;
+            10) clean_logs_command; read -p "Press Enter to continue..." ;;
+            11) edit_command; read -p "Press Enter to continue..." ;;
+            12)
+                # `|| true`: a failed re-issue (rate limit, port 80, DNS) must
+                # not let `set -e` kill the menu loop — keep showing the menu.
+                renew_ssl_command || true
+                read -p "Press Enter to continue..."
+                ;;
+            13) uninstall_command; read -p "Press Enter to continue..." ;;
+            14) update_command; read -p "Press Enter to continue..." ;;
+            0) clear; exit 0 ;;
+            *) 
+                echo -e "${RED}❌ Invalid option!${NC}"
+                sleep 1
+                ;;
+        esac
+    done
+}
+
+# Auto-detect existing installation if server wasn't specified via command line
+# This allows running commands on existing installation without --nginx/--caddy flag
+if [ "$COMMAND" != "install" ] && [ "$WEB_SERVER_EXPLICIT" = false ]; then
+    detect_existing_installation
+fi
+
+# Main execution
+case "$COMMAND" in
+    install) install_command ;;
+    up) up_command ;;
+    down) down_command ;;
+    restart) restart_command ;;
+    status) status_command ;;
+    logs) logs_command ;;
+    logs-size) logs_size_command ;;
+    clean-logs) clean_logs_command ;;
+    edit) edit_command ;;
+    uninstall) uninstall_command ;;
+    template) template_command ;;
+    renew-ssl) renew_ssl_command ;;
+    reissue-cert|reissue|recert) reissue_cert_command ;;
+    guide) guide_command ;;
+    menu) main_menu ;;
+    update) update_command ;;
+    check-update) update_command ;;
+    help) show_help ;;
+    --version|-v) echo "Selfsteal Management Script v$SCRIPT_VERSION" ;;
+    --help|-h) show_help ;;
+    "") 
+        # For menu mode without explicit server, try to detect existing installation
+        if [ "$WEB_SERVER_EXPLICIT" = false ]; then
+            detect_existing_installation
+        fi
+        main_menu 
+        ;;
+    *) 
+        echo -e "${RED}❌ Unknown command: $COMMAND${NC}"
+        echo "Use '$APP_NAME --help' for usage information."
+        exit 1
+        ;;
+esac
