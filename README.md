@@ -7,7 +7,7 @@
 | Утилита | Версия | Команда после установки | Назначение |
 |---|---|---|---|
 | `remnanode.sh` | 5.0.0 | `remnanode` | RemnaNode (контейнер `remnawave/node`) и Xray-core, геоданные roscomvpn |
-| `selfsteal.sh` | 3.1.0 | `selfsteal` | Сайт-маскировка для Xray Reality на Caddy или Nginx, сертификаты, шаблоны сайтов |
+| `selfsteal.sh` | 3.1.1 | `selfsteal` | Сайт-маскировка для Xray Reality на Caddy или Nginx, сертификаты, шаблоны сайтов |
 | `warp.sh` | 1.0.0 | `warp-manager` | Cloudflare WARP (через wgcf и WireGuard), готовые outbound для Xray, watchdog |
 
 Репозиторий: https://github.com/celestialhq/obla-node-starter, ветка `main`.
@@ -256,21 +256,18 @@ sudo selfsteal --nginx --force --domain reality.example.com --port 8443 --templa
 
 ### Hysteria2 рядом с VLESS Reality на порту 443
 
-Нужны и TCP, и UDP 443. Инбаунд Hysteria2 создаётся в панели, selfsteal его не ставит. Голый Hysteria2
-на UDP 443 отвечает на любой QUIC-запрос сканера кодом 404 и параметрами QUIC, как у прокси (DATAGRAM,
-большие окна). Выберите один из вариантов (не комбинируйте).
+Нужны и TCP, и UDP 443. Инбаунд Hysteria2 создаётся в панели, selfsteal его не ставит. Без маскировки
+Hysteria2 на UDP 443 отвечает на HTTP/3-запрос сканера кодом 404 вместо сайта. Есть два варианта, вместе
+их не включают. Начните с `masquerade`; `salamander` берите, если он проходит у вашего провайдера.
 
-**Вариант 1, рекомендуется: salamander.** В `streamSettings` инбаунда:
+| | `masquerade` | `salamander` |
+|---|---|---|
+| Что видит сканер | тот же сайт по HTTP/3, но с параметрами QUIC, как у прокси (DATAGRAM, большие окна) | ничего, сервер не отвечает |
+| Как выглядит трафик | обычный QUIC | неопознанный UDP, провайдер может его резать |
 
-```json
-"finalmask": { "udp": [ { "type": "salamander", "settings": { "password": "<случайный>" } } ] }
-```
-
-Пароль: `openssl rand -hex 16`. Тот же объект нужно вставить в поле Final Mask хоста в Remnawave, иначе
-клиенты не подключатся. Зонды не получают ответа вообще. Цена: трафик перестаёт выглядеть как QUIC.
-
-Полный инбаунд (формат проверен на Xray 26.11.9; сертификат тот же, что у TCP-сайта, например из
-`--external-cert`):
+**Вариант 1: masquerade.** Нужны сайт из `--trojan-fallback` (порт по умолчанию 7077) и тот же
+сертификат, что у TCP-сайта (например из `--external-cert`). Полный инбаунд (формат проверен на Xray
+26.11.9):
 
 ```json
 {
@@ -286,20 +283,26 @@ sudo selfsteal --nginx --force --domain reality.example.com --port 8443 --templa
         { "certificateFile": "/etc/ssl/selfsteal/fullchain.crt", "keyFile": "/etc/ssl/selfsteal/private.key" }
       ]
     },
-    "hysteriaSettings": { "version": 2 },
-    "finalmask": { "udp": [ { "type": "salamander", "settings": { "password": "<случайный>" } } ] }
+    "hysteriaSettings": {
+      "version": 2,
+      "masquerade": { "type": "proxy", "url": "http://127.0.0.1:7077" }
+    }
   }
 }
 ```
 
-**Вариант 2: masquerade.** В `hysteriaSettings`, на сайт из `--trojan-fallback` (порт по умолчанию 7077):
+**Вариант 2: salamander.** В том же инбаунде уберите `masquerade` и добавьте в `streamSettings`:
 
 ```json
-"masquerade": { "type": "proxy", "url": "http://127.0.0.1:7077" }
+"finalmask": { "udp": [ { "type": "salamander", "settings": { "password": "<случайный>" } } ] }
 ```
 
-Сертификат должен быть тем же, что у TCP-сайта (`--external-cert`, `/etc/ssl/selfsteal/...`). Слабее: сканер
-по-прежнему видит QUIC DATAGRAM. С salamander не совмещать: без пароля до страницы никто не дойдёт.
+Пароль: `openssl rand -hex 16`. Поле Final Mask у хоста в Remnawave оставьте пустым: маска возьмётся из
+инбаунда. Если заполняете его, вставляйте только внутренний объект `{ "udp": [ ... ] }`, без
+`"finalmask"`. После изменения клиентам нужно обновить подписку.
+
+Проверяйте `salamander` обычным трафиком, а не только пингом в клиенте: бывает, что пинг проходит, а сайты
+не открываются. Тогда вернитесь к `masquerade`.
 
 Если Hysteria2 не используется, на UDP 443 не должно ничего слушать.
 

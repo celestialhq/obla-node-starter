@@ -7,9 +7,9 @@
 # ║  Based on remnawave-scripts by DigneZzZ (MIT)                  ║
 # ║  License: MIT                                                  ║
 # ╚════════════════════════════════════════════════════════════════╝
-# VERSION=3.1.0
+# VERSION=3.1.1
 
-SCRIPT_VERSION="3.1.0"
+SCRIPT_VERSION="3.1.1"
 
 # Handle @ prefix for consistency with other scripts
 if [ $# -gt 0 ] && [ "$1" = "@" ]; then
@@ -6789,18 +6789,20 @@ guide_command() {
     local tf_port
     tf_port=$(read_install_setting "$APP_DIR/.env" TROJAN_FALLBACK_PORT) || tf_port="$TROJAN_FALLBACK_PORT"
     echo -e "${BLUE}🛰️  Hysteria2 next to Reality on port 443 (TCP + UDP):${NC}"
-    echo -e "${GRAY}A bare Hysteria2 inbound on UDP 443 answers any QUIC probe with 404 and proxy-like${NC}"
-    echo -e "${GRAY}QUIC parameters. The inbound lives in the panel; pick ONE option (do not combine):${NC}"
-    echo -e "${WHITE}Option 1 (recommended): salamander${NC}${GRAY} - probes get no answer at all.${NC}"
-    echo -e "${GRAY}Add to the inbound's streamSettings (password: ${WHITE}openssl rand -hex 16${GRAY}):${NC}"
-    echo -e "${WHITE}   \"finalmask\": { \"udp\": [ { \"type\": \"salamander\", \"settings\": { \"password\": \"<random>\" } } ] }${NC}"
-    echo -e "${GRAY}Put the SAME object into the Final Mask field of the host in Remnawave, otherwise${NC}"
-    echo -e "${GRAY}clients cannot connect. Trade-off: the traffic no longer looks like QUIC.${NC}"
-    echo -e "${WHITE}Option 2: masquerade${NC}${GRAY} - weaker, a scanner still sees QUIC DATAGRAM.${NC}"
+    echo -e "${GRAY}Without masking, Hysteria2 on UDP 443 answers an HTTP/3 probe with 404 instead of the${NC}"
+    echo -e "${GRAY}site. The inbound lives in the panel; pick ONE option (do not combine):${NC}"
+    echo -e "${WHITE}Option 1 (start here): masquerade${NC}${GRAY} - probes get the site, traffic looks like QUIC.${NC}"
     echo -e "${GRAY}In hysteriaSettings (needs --trojan-fallback; the certificate must be the domain${NC}"
     echo -e "${GRAY}certificate of the TCP site, e.g. --external-cert: /etc/ssl/selfsteal/...):${NC}"
     echo -e "${WHITE}   \"masquerade\": { \"type\": \"proxy\", \"url\": \"http://127.0.0.1:${tf_port}\" }${NC}"
-    echo -e "${GRAY}Do not combine with salamander: nobody without the password would reach the page.${NC}"
+    echo -e "${GRAY}Trade-off: a scanner still sees proxy-like QUIC parameters (DATAGRAM, large windows).${NC}"
+    echo -e "${WHITE}Option 2: salamander${NC}${GRAY} - probes get no answer at all.${NC}"
+    echo -e "${GRAY}In the inbound's streamSettings (password: ${WHITE}openssl rand -hex 16${GRAY}):${NC}"
+    echo -e "${WHITE}   \"finalmask\": { \"udp\": [ { \"type\": \"salamander\", \"settings\": { \"password\": \"<random>\" } } ] }${NC}"
+    echo -e "${GRAY}Leave the Final Mask field of the Remnawave host empty (it inherits the inbound's mask),${NC}"
+    echo -e "${GRAY}then refresh the subscription in the clients.${NC}"
+    echo -e "${GRAY}Trade-off: the traffic looks like unknown UDP and some providers cut it. Test real${NC}"
+    echo -e "${GRAY}traffic, not only the ping in the client; if it fails, go back to masquerade.${NC}"
     echo -e "${YELLOW}If Hysteria2 is not used, nothing should listen on UDP 443.${NC}"
     echo
 
